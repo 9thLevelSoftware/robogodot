@@ -17,10 +17,10 @@ export class RuntimeBridgeClient {
   async prepare(config: BridgeLaunchConfig): Promise<void> {
     if (this.closed) throw new Error("Runtime bridge is closed.");
     if (this.secret) {
-      if (this.secret.sessionId !== config.sessionId || this.config?.args[4] !== config.args[4]) throw new Error("Runtime bridge config is already prepared for another session.");
+      if (this.secret.sessionId !== config.sessionId || this.config?.configPath !== config.configPath) throw new Error("Runtime bridge config is already prepared for another session.");
       return;
     }
-    const path = config.args[4]; if (!path) throw new Error("Runtime bridge config path is missing.");
+    const path = config.configPath;
     const raw = await readFile(path); if (raw.length > 32_768) throw new Error("Runtime bridge config exceeds bound.");
     const value = JSON.parse(raw.toString("utf8")) as SecretConfig; validateSecret(value, config.sessionId); this.secret = value; this.config = config;
   }

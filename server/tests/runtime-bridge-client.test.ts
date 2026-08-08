@@ -15,7 +15,7 @@ async function fixture(port: number) {
   const sessionRoot = join(userRoot, ".mcp", SESSION); await mkdir(sessionRoot, { recursive: true });
   const configPath = join(sessionRoot, "bridge-config-v1.json");
   await writeFile(configPath, JSON.stringify({ version: 1, protocolVersion: 1, sessionId: SESSION, token: TOKEN, preferredPort: port }));
-  return { sessionId: SESSION, userRoot, sessionRoot, manifestVersion: 1, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd", args: ["--script", "x", "--", "--mcp-runtime-config", configPath] } as const;
+  return { sessionId: SESSION, userRoot, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd", args: ["--script", "x", "--", "--mcp-runtime-config", configPath] } as const;
 }
 
 afterEach(async () => { await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
@@ -59,7 +59,7 @@ describe("runtime bridge protocol", () => {
 describe("RuntimeBridgeClient", () => {
   it("uses the prepared one-shot config after the launcher consumes it", async () => {
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN }); const config = await fixture(bridge.port); const client = new RuntimeBridgeClient();
-    await client.prepare(config); await unlink(config.args[4]!); await expect(client.connect(config)).resolves.toBe("socket");
+    await client.prepare(config); await unlink(config.configPath); await expect(client.connect(config)).resolves.toBe("socket");
     await client.close(); await bridge.close();
   });
 
@@ -96,7 +96,7 @@ describe("RuntimeBridgeClient", () => {
 
   it("allows a new connection attempt after an unpublished attempt rejects", async () => {
     const client = new RuntimeBridgeClient();
-    const invalid = await fixture(1); await writeFile(invalid.args[4]!, "not json");
+    const invalid = await fixture(1); await writeFile(invalid.configPath, "not json");
     await expect(client.connect(invalid)).rejects.toThrow();
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN });
     await expect(client.connect(await fixture(bridge.port))).resolves.toBe("socket");
@@ -124,7 +124,7 @@ describe("RuntimeBridgeClient", () => {
   it("keeps file fallback usable when the server proof arrives after the shared deadline", async () => {
     const provisional = await fixture(1);
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, ackDelayMs: 400 });
-    const config = { ...provisional, args: ["--script", "x", "--", "--mcp-runtime-config", provisional.args[4]!] } as const;
+    const config = { ...provisional, args: ["--script", "x", "--", "--mcp-runtime-config", provisional.configPath] } as const;
     const stored = JSON.parse(await (await import("node:fs/promises")).readFile(config.args[4], "utf8")); stored.preferredPort = bridge.port; await writeFile(config.args[4], JSON.stringify(stored));
     const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(config)).toBe("file");
     await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
@@ -134,7 +134,7 @@ describe("RuntimeBridgeClient", () => {
   it("waits for authenticated peer readiness before publishing socket transport", async () => {
     const provisional = await fixture(1);
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, readyDelayMs: 400 });
-    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.args[4]!, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.args[4]!, JSON.stringify(stored));
+    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
     const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(provisional)).toBe("file");
     await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
     expect(bridge.requests).toHaveLength(1); await client.close(); await bridge.close();
@@ -142,7 +142,7 @@ describe("RuntimeBridgeClient", () => {
 
   it("keeps file fallback immutable when peer readiness is lost", async () => {
     const provisional = await fixture(1); const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, omitReady: true });
-    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.args[4]!, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.args[4]!, JSON.stringify(stored));
+    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
     const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(provisional)).toBe("file");
     await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true }); expect(bridge.requests).toHaveLength(1);
     await client.close(); await bridge.close();
@@ -150,7 +150,7 @@ describe("RuntimeBridgeClient", () => {
 
   it("keeps both peers file-eligible when readiness was written but lost before the client observed it", async () => {
     const provisional = await fixture(1); const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, loseReadyAfterSend: true });
-    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.args[4]!, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.args[4]!, JSON.stringify(stored));
+    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
     // The mock deliberately drops hello_ready after the kernel accepts the write.
     // Allow Windows worker scheduling to reach that synchronized protocol point;
     // this remains far below the production 3-second handshake deadline.

@@ -7,7 +7,7 @@ import { createRuntimeService } from "../src/index.js";
 import { ProcessRunner } from "../src/runtime/process.js";
 import { RuntimeBootstrap } from "../src/runtime/bootstrap.js";
 import { toToolError } from "../src/errors.js";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
 const processView = (running = true) => ({ childId: "child", pid: 42, startedAt: 100, running, exit: undefined, output: vi.fn().mockReturnValue({ records: [], next: 0, lost: 0, truncated: false }) });
@@ -187,14 +187,16 @@ describe("RuntimeSessionCoordinator", () => {
       const config = resolveConfig({ GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
       const managed = processView();
       const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
-      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "a".repeat(32), userRoot: "/tmp", sessionRoot: "/tmp/a", manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", "/tmp/a/config"] }), cleanup: vi.fn() };
+      const root = await mkdtemp(join(tmpdir(), "robogodot-runtime-port-")); const sessionRoot = join(root, "a"); const configPath = join(sessionRoot, "bridge-config-v1.json"); await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "a".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
       const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
       const service = createRuntimeService(config, {} as any, { environment: { GODOT_RUNTIME_PORT: String(config.runtimePort) }, runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
       const session = await service.launch("normal", {});
       expect(config.runtimePort).toBe(42001);
       expect(bootstrap.prepare).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 42001 }));
-      expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ args: ["--runtime-config", "/tmp/a/config"], env: expect.objectContaining({ GODOT_RUNTIME_PORT: "42001" }), inheritEnv: false }));
+      expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ args: ["--runtime-config", expect.not.stringContaining(configPath)], env: expect.objectContaining({ GODOT_RUNTIME_PORT: "42001" }), inheritEnv: false }));
       await service.stop(session.id);
+      await rm(root, { recursive: true, force: true });
     } finally { if (previous === undefined) delete process.env.GODOT_RUNTIME_PORT; else process.env.GODOT_RUNTIME_PORT = previous; }
   });
 
@@ -207,7 +209,8 @@ describe("RuntimeSessionCoordinator", () => {
       child.pid = 7777; child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = vi.fn(() => { child.exitCode = 0; child.emit("exit", 0, "SIGTERM"); child.stdout.emit("close"); child.stderr.emit("close"); return true; }); child.exitCode = null; child.signalCode = null;
       const spawn = vi.fn(() => child);
       const runner = new ProcessRunner({ spawn: spawn as any, validate: vi.fn().mockResolvedValue(undefined), verifyTree: vi.fn().mockResolvedValue(undefined) });
-      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "b".repeat(32), userRoot: "/tmp", sessionRoot: "/tmp/b", manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", "/tmp/b/config"] }), cleanup: vi.fn() };
+      const root = await mkdtemp(join(tmpdir(), "robogodot-runtime-spawn-")); const sessionRoot = join(root, "b"); const configPath = join(sessionRoot, "bridge-config-v1.json"); await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "b".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
       const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
       const service = createRuntimeService(config, {} as any, { runner, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
       const launching = service.launch("normal", {});
@@ -216,8 +219,81 @@ describe("RuntimeSessionCoordinator", () => {
       const session = await launching;
       expect(spawn.mock.calls[0]![2].env.GODOT_RUNTIME_PORT).toBe("42001");
       expect(spawn.mock.calls[0]![2].env.GODOT_RUNTIME_PORT).not.toBe("49999");
-      await service.stop(session.id);
+      await service.stop(session.id); await rm(root, { recursive: true, force: true });
     } finally { if (previous === undefined) delete process.env.GODOT_RUNTIME_PORT; else process.env.GODOT_RUNTIME_PORT = previous; }
+  });
+
+  it("isolates the default production runtime environment from ambient credentials and ports", async () => {
+    const previous = { HOME: process.env.HOME, GODOT_RUNTIME_PORT: process.env.GODOT_RUNTIME_PORT, GODOT_AMBIENT_SENTINEL: process.env.GODOT_AMBIENT_SENTINEL, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK };
+    const stage = await mkdtemp(join(tmpdir(), "robogodot-default-runtime-env-"));
+    try {
+      process.env.HOME = "/ambient-secret-home";
+      process.env.GODOT_RUNTIME_PORT = "49999";
+      process.env.GODOT_AMBIENT_SENTINEL = "ambient-godot-secret";
+      process.env.SSH_AUTH_SOCK = "/ambient/ssh-agent";
+      const config = resolveConfig({ GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+      const configPath = join(stage, "bridge-config-v1.json"); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "c".repeat(32), userRoot: stage, sessionRoot: stage, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
+      const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
+      const session = await service.launch("normal", {});
+      const launched = runner.start.mock.calls[0]![0] as any;
+      expect(launched.inheritEnv).toBe(false);
+      expect(launched.env.GODOT_RUNTIME_PORT).toBe(String(config.runtimePort));
+      expect(launched.env.GODOT_RUNTIME_PORT).not.toBe("49999");
+      expect(launched.env.GODOT_RUNTIME_TOKEN).toMatch(/^[a-f0-9]{64}$/);
+      expect(launched.env.GODOT_AMBIENT_SENTINEL).toBeUndefined();
+      expect(launched.env.SSH_AUTH_SOCK).toBeUndefined();
+      expect(launched.env.HOME).not.toBe("/ambient-secret-home");
+      expect(launched.env.HOME).not.toBe("/ambient-secret-home");
+      expect(launched.env.XDG_CONFIG_HOME).not.toBe("/ambient-secret-home");
+      expect(launched.env.XDG_CACHE_HOME).not.toBe("/ambient-secret-home");
+      expect(launched.env.XDG_DATA_HOME).not.toBe("/ambient-secret-home");
+      expect(launched.env.TMPDIR).not.toBe("/ambient-secret-home");
+      for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "TMPDIR"]) await expect(lstat(launched.env[key])).resolves.toMatchObject({ isDirectory: expect.any(Function) });
+      await service.stop(session.id);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      await rm(stage, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels a pending integrated preparation without global stopCurrent or late cleanup of a replacement", async () => {
+    let rejectPreparation!: (error: Error) => void;
+    const preparation = new Promise<any>((_, reject) => { rejectPreparation = reject; });
+    const token = "z".repeat(64); const close = vi.fn();
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, secret: () => token, sessionId: () => "1".repeat(32) });
+    const launch = coordinator.integratedLaunch("normal", () => preparation);
+    const stopping = coordinator.stop("1".repeat(32));
+    await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
+    rejectPreparation(new Error(`late preparation failure ${token}`));
+    await expect(launch).rejects.toThrow("late preparation failure");
+    await expect(stopping).resolves.toMatchObject({ sessionId: "1".repeat(32) });
+    expect(runner.stopCurrent).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    const next = await coordinator.launch("normal", options);
+    await coordinator.stop(next.id);
+  });
+
+  it("waits for a pending prepared owner to settle before exact cleanup and blocks replacement", async () => {
+    let resolvePreparation!: (value: any) => void;
+    const preparation = new Promise<any>(resolve => { resolvePreparation = resolve; });
+    const close = vi.fn().mockResolvedValue(undefined);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "2".repeat(32) });
+    const launch = coordinator.integratedLaunch("normal", () => preparation);
+    const stopping = coordinator.stop("2".repeat(32));
+    expect(close).not.toHaveBeenCalled();
+    await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
+    resolvePreparation({ process: options, connect: vi.fn(), close });
+    await expect(launch).rejects.toThrow(/cancelled/);
+    await expect(stopping).resolves.toMatchObject({ sessionId: "2".repeat(32) });
+    expect(close).toHaveBeenCalledOnce();
+    expect(runner.start).not.toHaveBeenCalled();
+    const next = await coordinator.launch("normal", options);
+    await coordinator.stop(next.id);
   });
 
   it("owns one opaque immutable session and rejects concurrent and stale calls", async () => {

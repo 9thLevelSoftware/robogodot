@@ -34,12 +34,13 @@ export function redactRuntimeError(error: unknown, secrets: readonly string[]): 
 }
 
 function redactRuntimeValue(value: unknown, secrets: readonly string[], depth = 0): unknown {
-  if (value === undefined || value === null || depth > 8) return value;
+  if (value === undefined || value === null) return value;
   if (typeof value === "string") return redactSecrets(value, secrets);
+  if (depth > 8) return typeof value === "object" ? "[redacted]" : value;
   if (Array.isArray(value)) return value.map(item => redactRuntimeValue(item, secrets, depth + 1));
   if (typeof value !== "object") return value;
   const output: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) output[key] = redactRuntimeValue(item, secrets, depth + 1);
+  for (const [key, item] of Object.entries(value)) output[redactSecrets(key, secrets)] = redactRuntimeValue(item, secrets, depth + 1);
   return output;
 }
 

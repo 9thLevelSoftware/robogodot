@@ -19,7 +19,9 @@ export interface DapAttachment extends RuntimeLifecycle { readonly status: DapCl
 export interface RuntimeDebugAttach { host: string; port: number; timeoutMs: number; bridge?: { transport: "socket" | "file" }; initialBreakpoints?: readonly { path: string; lines: readonly number[] }[] }
 export interface RuntimePreparedLaunch extends RuntimeLifecycle { process: ProcessStartOptions; connect(): Promise<{ attachment: RuntimeBridgeAttachment; root: string; transport: "socket" | "file" }> }
 
-interface OwnedSession { id: string; secret: string; mode: RuntimeMode; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; bridge: RuntimeBridgeAttachment | undefined; prepared: RuntimeLifecycle | undefined; lateCleanupPending: boolean; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined }
+interface OwnedSession {
+  id: string; secret: string; mode: RuntimeMode; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; processAttempted: boolean; bridge: RuntimeBridgeAttachment | undefined; prepared: RuntimeLifecycle | undefined; lateCleanupPending: boolean; operationPending: boolean; operationSettled: Promise<void>; resolveOperation: () => void; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined
+}
 
 export class RuntimeSessionCoordinator {
   private owned: OwnedSession | undefined;
@@ -72,10 +74,13 @@ export class RuntimeSessionCoordinator {
     if (this.closing) return Promise.reject(runtimeError("Runtime coordinator is closing.", "Wait for shutdown to finish."));
     if (this.owned || this.launchWork) return Promise.reject(runtimeError("A runtime session is already starting or active.", "Stop the current runtime session before launching another."));
     this.lastStopped = undefined;
-    const owned: OwnedSession = { id: this.sessionId(), secret: this.secret(), mode, state: "starting", process: undefined, bridge: undefined, prepared: undefined, lateCleanupPending: false, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
+    const owned = this.createOwned(mode);
     this.owned = owned;
-    const work = this.performIntegratedLaunch(owned, prepare, debugAttach); this.launchWork = work;
-    void work.finally(() => { if (this.launchWork === work) this.launchWork = undefined; }).catch(() => {});
+    const rawWork = this.performIntegratedLaunch(owned, prepare, debugAttach);
+    let work!: Promise<RuntimeSessionSnapshot>;
+    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
+    this.launchWork = work;
+    void work.catch(() => {});
     return work;
   }
 
@@ -97,11 +102,13 @@ export class RuntimeSessionCoordinator {
     if (this.closing) return Promise.reject(runtimeError("Runtime coordinator is closing.", "Wait for shutdown to finish."));
     if (this.owned || this.launchWork) return Promise.reject(runtimeError("A runtime session is already starting or active.", "Stop the current runtime session before launching another."));
     this.lastStopped = undefined;
-    const owned: OwnedSession = { id: this.sessionId(), secret: this.secret(), mode, state: "starting", process: undefined, bridge: undefined, prepared: undefined, lateCleanupPending: false, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
+    const owned = this.createOwned(mode);
     this.owned = owned;
-    const work = this.performLaunch(owned, options, deadline);
+    const rawWork = this.performLaunch(owned, options, deadline);
+    let work!: Promise<RuntimeSessionSnapshot>;
+    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
     this.launchWork = work;
-    void work.finally(() => { if (this.launchWork === work) this.launchWork = undefined; }).catch(() => {});
+    void work.catch(() => {});
     return work;
   }
 
@@ -196,21 +203,34 @@ export class RuntimeSessionCoordinator {
 
   private async performLaunch(owned: OwnedSession, options: ProcessStartOptions, deadline?: number): Promise<RuntimeSessionSnapshot> {
     try {
+      owned.processAttempted = true;
       const starting = Promise.resolve(this.runner.start({ ...options, env: { ...options.env, GODOT_RUNTIME_TOKEN: owned.secret } }));
-      owned.process = deadline === undefined ? await starting : await beforeDeadline(starting, deadline, async process => { await this.runner.stop(process.childId); });
+      if (deadline === undefined) owned.process = await starting;
+      else {
+        owned.lateCleanupPending = true;
+        owned.process = await beforeDeadline(starting, deadline, async process => {
+          owned.process = process;
+          try { await this.runner.stop(process.childId); owned.process = undefined; }
+          finally { owned.lateCleanupPending = false; if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap) this.clear(owned); }
+        });
+        owned.lateCleanupPending = false;
+      }
       if (this.owned !== owned || owned.state === "stopping") throw new Error("Runtime launch was cancelled during shutdown.");
       owned.state = owned.mode === "debug" && owned.dap ? "debug_ready" : "running";
       this.startMonitor(owned);
       return snapshot(owned);
     } catch (error) {
-      owned.state = "failed";
+      const stopping = owned.state === "stopping";
+      if (!stopping) owned.state = "failed";
       const failures: unknown[] = [redactRuntimeError(error, [owned.secret])]; let processConfirmed = owned.process === undefined;
-      try { if (owned.process) await this.runner.stop(owned.process.childId); else await this.runner.stopCurrent(); processConfirmed = true; }
-      catch (cleanupError) { failures.push(redactRuntimeError(cleanupError, [owned.secret])); processConfirmed = false; }
-      if (await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]))) owned.dap = undefined;
-      if (await cleanup(owned.bridge, failures, value => redactRuntimeError(value, [owned.secret]))) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
-      if (processConfirmed && await cleanup(owned.prepared, failures, value => redactRuntimeError(value, [owned.secret]))) owned.prepared = undefined;
-      if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) this.clear(owned);
+      if (!stopping) {
+        try { if (owned.process) await this.runner.stop(owned.process.childId); else if (owned.prepared || owned.dap || owned.bridge) await this.runner.stopCurrent(); processConfirmed = true; }
+        catch (cleanupError) { failures.push(redactRuntimeError(cleanupError, [owned.secret])); processConfirmed = false; }
+        if (await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]))) owned.dap = undefined;
+        if (await cleanup(owned.bridge, failures, value => redactRuntimeError(value, [owned.secret]))) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
+        if (processConfirmed && await cleanup(owned.prepared, failures, value => redactRuntimeError(value, [owned.secret]))) owned.prepared = undefined;
+        if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) this.clear(owned);
+      }
       if (failures.length > 1) throw new AggregateError(failures, failures[0] instanceof Error ? failures[0].message : "Runtime launch failed.");
       throw failures[0];
     }
@@ -226,8 +246,10 @@ export class RuntimeSessionCoordinator {
         owned.prepared = value; owned.lateCleanupPending = false; if (this.owned !== owned) this.owned = owned; owned.state = "failed";
         try { await value.close(); owned.prepared = undefined; if (!owned.process?.running && !owned.bridge && !owned.dap) this.clear(owned); } catch { /* retained for exact-session retry */ }
       });
-      owned.lateCleanupPending = false;
       owned.prepared = prepared;
+      if (this.owned !== owned || owned.state === "stopping") throw new Error("Runtime launch was cancelled during preparation.");
+      owned.lateCleanupPending = false;
+      if (this.owned !== owned) throw new Error("Runtime launch was cancelled before process start.");
       await this.performLaunch(owned, prepared.process, deadline);
       const connecting = Promise.resolve(prepared.connect());
       const connected = deadline === undefined ? await connecting : await beforeDeadline(connecting, deadline, value => value.attachment.close());
@@ -260,7 +282,11 @@ export class RuntimeSessionCoordinator {
       const safeError = redactRuntimeError(error, [owned.secret]);
       if (owned.lateCleanupPending) { owned.state = "failed"; throw safeError; }
       if (owned.state === "running" && owned.process?.running && owned.bridge && owned.dap?.status.state === "degraded") throw safeError;
-      if (this.owned === owned && owned.state !== "failed") { try { await this.stop(owned.id); } catch (cleanupError) { throw new AggregateError([safeError, redactRuntimeError(cleanupError, [owned.secret])], safeError.message); } }
+      if (owned.state === "stopping") throw safeError;
+      if (this.owned === owned && owned.state !== "failed") {
+        this.settleOperation(owned);
+        try { await this.stop(owned.id); } catch (cleanupError) { throw new AggregateError([safeError, redactRuntimeError(cleanupError, [owned.secret])], safeError.message); }
+      }
       throw safeError;
     }
   }
@@ -274,10 +300,11 @@ export class RuntimeSessionCoordinator {
 
   private async performStop(owned: OwnedSession): Promise<RuntimeStopResult> {
     owned.state = "stopping";
+    if (owned.operationPending) await owned.operationSettled;
     let first: unknown; let result: StopResult | undefined;
-    const attempt = async (action: (() => void | Promise<void>) | undefined) => { if (!action) return true; try { await action(); return true; } catch (error) { first ??= error; return false; } };
+    const attempt = async (action: (() => void | Promise<void>) | undefined) => { if (!action) return true; try { await action(); return true; } catch (error) { first ??= redactRuntimeError(error, owned.secret ? [owned.secret] : []); return false; } };
     let processConfirmed = owned.process === undefined;
-    await attempt(async () => { try { if (owned.process) result = await this.runner.stop(owned.process.childId); else await this.runner.stopCurrent(); processConfirmed = true; } catch (error) { processConfirmed = false; throw error; } });
+    await attempt(async () => { try { if (owned.process) result = await this.runner.stop(owned.process.childId); else if (owned.processAttempted && owned.prepared) await this.runner.stopCurrent(); processConfirmed = true; } catch (error) { processConfirmed = false; throw error; } });
     if (await attempt(owned.dap ? () => owned.dap!.close() : undefined)) owned.dap = undefined;
     if (await attempt(owned.bridge ? () => owned.bridge!.close() : undefined)) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
     if (processConfirmed && await attempt(owned.prepared ? () => owned.prepared!.close() : undefined)) owned.prepared = undefined;
@@ -314,7 +341,20 @@ export class RuntimeSessionCoordinator {
     catch { throw new GodotMcpError("invalid_args", "Debug source path is outside the configured project or is not a canonical GDScript file.", "Pass an existing contained project-relative .gd path."); }
   }
 
+  private createOwned(mode: RuntimeMode): OwnedSession {
+    let resolveOperation!: () => void;
+    const operationSettled = new Promise<void>(resolve => { resolveOperation = resolve; });
+    return { id: this.sessionId(), secret: this.secret(), mode, state: "starting", process: undefined, processAttempted: false, bridge: undefined, prepared: undefined, lateCleanupPending: false, operationPending: true, operationSettled, resolveOperation, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
+  }
+
+  private settleOperation(owned: OwnedSession): void {
+    if (!owned.operationPending) return;
+    owned.operationPending = false;
+    owned.resolveOperation();
+  }
+
   private clear(owned: OwnedSession): void {
+    if (owned.operationPending) return;
     this.stopMonitor();
     owned.secret = ""; owned.bridge = undefined; owned.prepared = undefined; owned.lateCleanupPending = false; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; owned.dap = undefined; owned.process = undefined;
     if (this.owned === owned) this.owned = undefined;

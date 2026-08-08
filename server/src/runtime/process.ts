@@ -361,11 +361,11 @@ export class ProcessRunner {
 function remaining(deadline: number): number { return Math.max(0, deadline - Date.now()); }
 
 export async function captureWindowsProcessTree(pid: number, timeoutMs: number, query: WindowsProcessQuery = defaultWindowsProcessQuery): Promise<readonly WindowsProcessIdentity[]> {
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error("Cannot capture a Windows process tree without a valid PID.");
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Cannot capture a Windows process tree without a valid PID.");
   const records = await query(timeoutMs);
   const byParent = new Map<number, WindowsProcessIdentity[]>();
   for (const record of records) {
-    if (!Number.isInteger(record.pid) || !Number.isInteger(record.parentPid) || !record.creationDate) throw new Error("Windows process identity records are incomplete.");
+    validateWindowsProcessIdentity(record);
     const children = byParent.get(record.parentPid) ?? [];
     children.push(record); byParent.set(record.parentPid, children);
   }
@@ -382,13 +382,21 @@ export async function captureWindowsProcessTree(pid: number, timeoutMs: number, 
 }
 
 export async function verifyWindowsProcessTree(pid: number, timeoutMs: number, snapshot: readonly WindowsProcessIdentity[], query: WindowsProcessQuery = defaultWindowsProcessQuery): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Cannot verify a Windows process tree without a valid PID.");
   if (!snapshot.length) throw new Error("Windows process-tree proof has no owned identities.");
+  for (const identity of snapshot) validateWindowsProcessIdentity(identity);
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
     const current = await query(Math.max(1, deadline - Date.now()));
     const ownedPids = new Set(snapshot.map(identity => identity.pid));
+    const snapshotByPid = new Map(snapshot.map(identity => [identity.pid, identity]));
     const alive: WindowsProcessIdentity[] = [];
     const pending = [...current];
+    for (const record of current) {
+      validateWindowsProcessIdentity(record);
+      const captured = snapshotByPid.get(record.pid);
+      if (captured && captured.creationDate !== record.creationDate) throw new Error(`Windows process identity changed for PID ${record.pid}.`);
+    }
     let progressed = true;
     while (progressed) {
       progressed = false;
@@ -417,7 +425,7 @@ async function defaultWindowsProcessQuery(timeoutMs: number): Promise<readonly W
     const timer = setTimeout(() => { try { helper.kill(); } catch { /* best effort */ } finish(new Error(`Windows process query timed out after ${timeoutMs} ms.`)); }, timeoutMs);
     const finish = (error?: Error) => {
       if (settled) return; settled = true; clearTimeout(timer); helper.stdout?.off("data", onStdout); helper.stderr?.off("data", onStderr); helper.off("error", onError); helper.off("exit", onExit);
-      error ? reject(error) : resolve(parseWindowsProcessTable(stdout, stderr));
+      error ? reject(error) : (() => { try { resolve(parseWindowsProcessTable(stdout, stderr)); } catch (parseError) { reject(parseError instanceof Error ? parseError : new Error(String(parseError))); } })();
     };
     const onStdout = (chunk: Buffer) => { stdout += chunk.toString("utf8"); };
     const onStderr = (chunk: Buffer) => { stderr += chunk.toString("utf8"); };
@@ -427,16 +435,31 @@ async function defaultWindowsProcessQuery(timeoutMs: number): Promise<readonly W
   });
 }
 
-function parseWindowsProcessTable(stdout: string, stderr: string): readonly WindowsProcessIdentity[] {
+export function parseWindowsProcessTable(stdout: string, stderr: string): readonly WindowsProcessIdentity[] {
   if (!stdout.trim()) { if (stderr.trim()) throw new Error(`Windows process query returned no records: ${stderr.trim()}`); return []; }
   let parsed: unknown;
   try { parsed = JSON.parse(stdout); } catch (error) { throw new Error(`Windows process query returned invalid JSON: ${errorMessage(error)}`); }
   const rows = Array.isArray(parsed) ? parsed : [parsed];
   return rows.map(row => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("Windows process identity record is not an object.");
     const record = row as Record<string, unknown>;
-    const pid = Number(record.ProcessId); const parentPid = Number(record.ParentProcessId); const creationDate = String(record.CreationDate ?? "");
+    const pid = parseWindowsInteger(record.ProcessId, "ProcessId");
+    const parentPid = parseWindowsInteger(record.ParentProcessId, "ParentProcessId");
+    if (typeof record.CreationDate !== "string") throw new Error("Windows process identity CreationDate is invalid.");
+    const creationDate = record.CreationDate.trim();
+    if (!creationDate || creationDate.length > 256 || /[\u0000-\u001f\u007f]/.test(creationDate)) throw new Error("Windows process identity CreationDate is invalid.");
     return { pid, parentPid, creationDate };
   });
+}
+
+function parseWindowsInteger(value: unknown, field: string): number {
+  const candidate = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(candidate) || candidate <= 0) throw new Error(`Windows process identity ${field} is invalid.`);
+  return candidate;
+}
+
+function validateWindowsProcessIdentity(record: WindowsProcessIdentity): void {
+  if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.parentPid) || record.parentPid <= 0 || typeof record.creationDate !== "string" || !record.creationDate.trim() || record.creationDate.length > 256 || /[\u0000-\u001f\u007f]/.test(record.creationDate)) throw new Error("Windows process identity records are incomplete or invalid.");
 }
 
 async function verifyTreeTermination(child: RuntimeChild, timeoutMs: number, platform: NodeJS.Platform = process.platform, query: WindowsProcessQuery = defaultWindowsProcessQuery): Promise<void> {

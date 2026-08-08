@@ -1,4 +1,4 @@
-import { link, lstat, open, readdir, realpath, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, open, readdir, realpath, rename, rm, unlink } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactRuntimeError } from "../errors.js";
@@ -20,6 +20,7 @@ export interface BridgeLaunchConfig {
   readonly sessionId: string;
   readonly userRoot: string;
   readonly sessionRoot: string;
+  readonly configPath: string;
   readonly manifestVersion: number;
   readonly launcherResource: typeof LAUNCHER_RESOURCE;
   readonly bridgeResource: typeof BRIDGE_RESOURCE;
@@ -27,13 +28,22 @@ export interface BridgeLaunchConfig {
 }
 
 interface PrepareResponse { userRoot: string; sessionRoot: string; manifestVersion: number; launcherPath: string; bridgePath: string; scene: string }
-interface Dependencies { publishConfig(path: string, contents: string): Promise<void> }
+interface Dependencies {
+  publishConfig(path: string, contents: string): Promise<void>;
+  beforeQuarantine?(approved: string, exact: string): void | Promise<void>;
+  removeQuarantine?(path: string): Promise<void>;
+}
 interface BootstrapBridge { call<T>(method: string, params?: unknown, options?: { timeoutMs?: number; maxRequestBytes?: number }): Promise<T> }
 
 export class RuntimeBootstrap {
   private readonly publishConfig: Dependencies["publishConfig"];
+  private readonly beforeQuarantine: NonNullable<Dependencies["beforeQuarantine"]>;
+  private readonly removeQuarantine: NonNullable<Dependencies["removeQuarantine"]>;
+  private readonly quarantineIdentities = new Map<string, { dev: number; ino: number }>();
   constructor(private readonly bridge: BootstrapBridge, dependencies: Partial<Dependencies> = {}) {
     this.publishConfig = dependencies.publishConfig ?? publishConfigAtomic;
+    this.beforeQuarantine = dependencies.beforeQuarantine ?? (() => undefined);
+    this.removeQuarantine = dependencies.removeQuarantine ?? (path => rm(path, { recursive: true, force: true }));
   }
 
   async prepare(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
@@ -53,7 +63,7 @@ export class RuntimeBootstrap {
       const configPath = join(canonical.sessionRoot, `bridge-config-v${MANIFEST_VERSION}.json`);
       const contents = JSON.stringify({ version: MANIFEST_VERSION, sessionId: options.sessionId, token: options.token, protocolVersion: options.protocolVersion, preferredPort: options.preferredPort, scene: response.scene, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE });
       await this.publishConfig(configPath, contents);
-      return Object.freeze({ sessionId: options.sessionId, userRoot: canonical.userRoot, sessionRoot: canonical.sessionRoot, manifestVersion: MANIFEST_VERSION, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE, args: Object.freeze(["--script", LAUNCHER_RESOURCE, "--", "--mcp-runtime-config", configPath]) });
+      return Object.freeze({ sessionId: options.sessionId, userRoot: canonical.userRoot, sessionRoot: canonical.sessionRoot, configPath, manifestVersion: MANIFEST_VERSION, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE, args: Object.freeze(["--script", LAUNCHER_RESOURCE, "--", "--mcp-runtime-config", configPath]) });
     } catch (error) {
       if (!(error instanceof ConfigCollisionError)) await cleanupReturnedSession(raw, options.sessionId);
       throw error;
@@ -65,13 +75,49 @@ export class RuntimeBootstrap {
     const approved = resolve(config.userRoot, ".mcp");
     const exact = resolve(approved, config.sessionId);
     if (resolve(config.sessionRoot) !== exact || !contained(approved, exact)) throw new Error("Runtime cleanup containment check failed.");
-    let stat;
-    try { stat = await lstat(exact); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    const userRoot = resolve(config.userRoot);
+    const parent = await verifiedDirectory(userRoot, "Runtime cleanup user root is not canonical.");
+    const privateParent = await verifiedDirectory(approved, "Runtime cleanup private parent is not canonical.");
+    const quarantines = (await readdir(approved)).filter(name => name.startsWith(`${QUARANTINE_PREFIX}${config.sessionId}-`)).map(name => join(approved, name));
+    let exactStat;
+    try { exactStat = await lstat(exact); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!quarantines.length) return;
+      for (const quarantine of quarantines) await this.removeVerifiedQuarantine(parent, privateParent, userRoot, approved, quarantine);
+      return;
+    }
+    if (!exactStat.isDirectory() || exactStat.isSymbolicLink() || await realpath(exact) !== exact || quarantines.length) throw new Error("Runtime cleanup denied a symbolic, non-canonical, or already quarantined session directory.");
+    await this.beforeQuarantine(approved, exact);
+    await assertIdentity(approved, privateParent, "Runtime cleanup private parent identity changed.");
+    await assertIdentity(userRoot, parent, "Runtime cleanup user root identity changed.");
+    const quarantine = join(approved, `${QUARANTINE_PREFIX}${config.sessionId}-${randomBytes(12).toString("hex")}`);
+    await rename(exact, quarantine);
+    const moved = await lstat(quarantine);
+    if (!moved.isDirectory() || moved.isSymbolicLink() || moved.dev !== exactStat.dev || moved.ino !== exactStat.ino || await realpath(quarantine) !== quarantine) throw new Error("Runtime cleanup identity changed during quarantine.");
+    this.quarantineIdentities.set(quarantine, { dev: moved.dev, ino: moved.ino });
+    try { await assertSafeTree(quarantine, approved); }
+    catch (error) {
+      await assertIdentity(approved, privateParent, "Runtime cleanup private parent identity changed during quarantine rollback.");
+      await assertIdentity(userRoot, parent, "Runtime cleanup user root identity changed during quarantine rollback.");
+      await rename(quarantine, exact).catch(() => undefined);
+      this.quarantineIdentities.delete(quarantine);
       throw error;
     }
-    if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(exact) !== exact) throw new Error("Runtime cleanup denied a symbolic or non-canonical session directory.");
-    await removeExactTree(approved, exact);
+    await this.removeQuarantine(quarantine);
+    this.quarantineIdentities.delete(quarantine);
+  }
+
+  private async removeVerifiedQuarantine(userRootIdentity: { dev: number; ino: number }, privateParentIdentity: { dev: number; ino: number }, userRoot: string, approved: string, quarantine: string): Promise<void> {
+    await assertIdentity(approved, privateParentIdentity, "Runtime cleanup private parent identity changed.");
+    await assertIdentity(userRoot, userRootIdentity, "Runtime cleanup user root identity changed.");
+    const expected = this.quarantineIdentities.get(quarantine);
+    if (!expected) throw new Error("Runtime cleanup quarantine ownership is unavailable; retaining the artifact.");
+    const stat = await lstat(quarantine);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== expected.dev || stat.ino !== expected.ino || await realpath(quarantine) !== quarantine) throw new Error("Runtime cleanup quarantine identity changed.");
+    await assertSafeTree(quarantine, approved);
+    await this.removeQuarantine(quarantine);
+    this.quarantineIdentities.delete(quarantine);
   }
 }
 
@@ -123,7 +169,7 @@ async function cleanupReturnedSession(value: unknown, sessionId: string): Promis
   if (typeof record.userRoot !== "string" || typeof record.sessionRoot !== "string") return;
   try {
     const canonical = await canonicalSession({ userRoot: record.userRoot, sessionRoot: record.sessionRoot, manifestVersion: 0, launcherPath: "", bridgePath: "", scene: "res://cleanup.tscn" }, sessionId);
-    await removeExactTree(join(canonical.userRoot, ".mcp"), canonical.sessionRoot);
+    await quarantineAndRemove(join(canonical.userRoot, ".mcp"), canonical.sessionRoot);
   } catch { /* never broaden cleanup beyond a proven exact canonical session */ }
 }
 
@@ -147,27 +193,49 @@ async function publishConfigAtomic(path: string, contents: string): Promise<void
   }
 }
 
-interface TreeEntry { path: string; directory: boolean; dev: number; ino: number; canonical: string }
-async function removeExactTree(approved: string, root: string): Promise<void> {
-  const entries: TreeEntry[] = [];
-  await snapshot(root);
-  for (const entry of entries.reverse()) {
-    await assertRootChain(approved, root);
-    const stat = await lstat(entry.path);
-    if (stat.isSymbolicLink() || stat.dev !== entry.dev || stat.ino !== entry.ino || await realpath(entry.path) !== entry.canonical) throw new Error("Runtime cleanup identity changed.");
-    if (entry.directory) await rmdir(entry.path); else await unlink(entry.path);
-  }
-  async function snapshot(path: string): Promise<void> {
-    const stat = await lstat(path); const canonical = await realpath(path);
-    if (stat.isSymbolicLink() || !contained(approved, canonical) || canonical !== resolve(path)) throw new Error("Runtime cleanup denied a symbolic link or canonical escape.");
-    entries.push({ path, directory: stat.isDirectory(), dev: stat.dev, ino: stat.ino, canonical });
-    if (stat.isDirectory()) for (const name of await readdir(path)) await snapshot(join(path, name));
-  }
+const QUARANTINE_PREFIX = ".mcp-runtime-quarantine-";
+type DirectoryIdentity = { dev: number; ino: number };
+
+async function verifiedDirectory(path: string, message: string): Promise<DirectoryIdentity> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path) !== resolve(path)) throw new Error(message);
+  return { dev: stat.dev, ino: stat.ino };
 }
 
-async function assertRootChain(approved: string, root: string): Promise<void> {
-  for (const path of [approved, root]) {
+async function assertIdentity(path: string, expected: DirectoryIdentity, message: string): Promise<void> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== expected.dev || stat.ino !== expected.ino || await realpath(path) !== resolve(path)) throw new Error(message);
+}
+
+async function assertSafeTree(root: string, approved: string): Promise<void> {
+  const inspect = async (path: string): Promise<void> => {
     const stat = await lstat(path);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path) !== resolve(path)) throw new Error("Runtime cleanup root identity changed.");
+    const canonical = await realpath(path);
+    if (stat.isSymbolicLink() || canonical !== resolve(path) || !contained(approved, canonical)) throw new Error("Runtime cleanup denied a symbolic link or canonical escape.");
+    if (stat.isDirectory()) for (const name of await readdir(path)) await inspect(join(path, name));
+  };
+  await inspect(root);
+}
+
+async function quarantineAndRemove(approved: string, root: string): Promise<void> {
+  const userRoot = resolve(approved, "..");
+  const userRootIdentity = await verifiedDirectory(userRoot, "Runtime cleanup user root is not canonical.");
+  const parent = await verifiedDirectory(approved, "Runtime cleanup private parent is not canonical.");
+  let stat;
+  try { stat = await lstat(root); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(root) !== resolve(root)) throw new Error("Runtime cleanup denied a symbolic or non-canonical session directory.");
+  await assertIdentity(approved, parent, "Runtime cleanup private parent identity changed.");
+  await assertIdentity(userRoot, userRootIdentity, "Runtime cleanup user root identity changed.");
+  const quarantine = join(approved, `${QUARANTINE_PREFIX}${randomBytes(12).toString("hex")}`);
+  await rename(root, quarantine);
+  const moved = await lstat(quarantine);
+  if (!moved.isDirectory() || moved.isSymbolicLink() || moved.dev !== stat.dev || moved.ino !== stat.ino || await realpath(quarantine) !== quarantine) throw new Error("Runtime cleanup identity changed during quarantine.");
+  try { await assertSafeTree(quarantine, approved); }
+  catch (error) {
+    await assertIdentity(approved, parent, "Runtime cleanup private parent identity changed during quarantine rollback.");
+    await assertIdentity(userRoot, userRootIdentity, "Runtime cleanup user root identity changed during quarantine rollback.");
+    await rename(quarantine, root).catch(() => undefined);
+    throw error;
   }
+  await rm(quarantine, { recursive: true, force: true });
 }

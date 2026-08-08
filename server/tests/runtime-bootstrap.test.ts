@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -29,11 +29,12 @@ describe("RuntimeBootstrap", () => {
     const f = await fixture(); const bootstrap = new RuntimeBootstrap(f.bridge);
     const config = await bootstrap.prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE });
     expect(f.bridge.call).toHaveBeenCalledWith("runtime.prepare", { sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE }, { timeoutMs: 15_000, maxRequestBytes: 32_768 });
-    expect(config).toEqual(expect.objectContaining({ sessionId: SESSION, userRoot: f.userRoot, sessionRoot: f.sessionRoot, manifestVersion: 1, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd" }));
+    expect(config).toEqual(expect.objectContaining({ sessionId: SESSION, userRoot: f.userRoot, sessionRoot: f.sessionRoot, configPath: expect.stringMatching(/bridge-config-v1\.json$/), manifestVersion: 1, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd" }));
     expect(config.args).toEqual(["--script", "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", "--", "--mcp-runtime-config", expect.any(String)]);
     expect(JSON.stringify(config)).not.toContain(TOKEN);
     expect(config.args.join(" ")).not.toContain(TOKEN);
-    const stored = JSON.parse(await readFile(config.args[4]!, "utf8"));
+    expect(config.configPath).toBe(config.args[4]);
+    const stored = JSON.parse(await readFile(config.configPath, "utf8"));
     expect(stored).toEqual({ version: 1, sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE, launcherResource: config.launcherResource, bridgeResource: config.bridgeResource });
   });
 
@@ -41,7 +42,7 @@ describe("RuntimeBootstrap", () => {
     const f = await fixture(); const bootstrap = new RuntimeBootstrap(f.bridge);
     const config = await bootstrap.prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301 });
     expect(f.bridge.call).toHaveBeenCalledWith("runtime.prepare", { sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301 }, { timeoutMs: 15_000, maxRequestBytes: 32_768 });
-    expect(JSON.parse(await readFile(config.args[4]!, "utf8"))).toMatchObject({ scene: SCENE });
+    expect(JSON.parse(await readFile(config.configPath, "utf8"))).toMatchObject({ scene: SCENE });
   });
 
   it("redacts the runtime token from an asynchronous bootstrap failure at the serialized error boundary", async () => {
@@ -118,6 +119,28 @@ describe("RuntimeBootstrap", () => {
     await symlink(outside, f.sessionRoot, process.platform === "win32" ? "junction" : "dir");
     await expect(bootstrap.cleanup(config)).rejects.toThrow(/symbolic|canonical/);
     expect(await readFile(join(outside, "keep"), "utf8")).toBe("safe");
+  });
+
+  it("fails closed when the verified private parent is swapped before quarantine", async () => {
+    const f = await fixture();
+    const config = await new RuntimeBootstrap(f.bridge).prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE });
+    const outside = await mkdtemp(join(tmpdir(), "robogodot-cleanup-swap-outside-")); roots.push(outside);
+    await writeFile(join(outside, "keep"), "sentinel");
+    const original = `${f.approvedRoot}.original`;
+    const bootstrap = new RuntimeBootstrap(f.bridge, { beforeQuarantine: async (approved: string) => { await rename(approved, original); await symlink(outside, approved, process.platform === "win32" ? "junction" : "dir"); } } as any);
+    await expect(bootstrap.cleanup(config)).rejects.toThrow(/identity|symbolic|canonical/);
+    expect(await readFile(join(outside, "keep"), "utf8")).toBe("sentinel");
+    expect((await lstat(join(original, SESSION))).isDirectory()).toBe(true);
+  });
+
+  it("retains a quarantined owner after removal failure and retries the same owner", async () => {
+    const f = await fixture(); const removeQuarantine = vi.fn().mockRejectedValueOnce(new Error("quarantine busy")).mockResolvedValueOnce(undefined);
+    const bootstrap = new RuntimeBootstrap(f.bridge, { removeQuarantine } as any);
+    const config = await bootstrap.prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE });
+    await expect(bootstrap.cleanup(config)).rejects.toThrow("quarantine busy");
+    expect((await readdir(f.approvedRoot)).some(name => name.startsWith(`.mcp-runtime-quarantine-${SESSION}-`))).toBe(true);
+    await expect(bootstrap.cleanup(config)).resolves.toBeUndefined();
+    expect(removeQuarantine).toHaveBeenCalledTimes(2);
   });
 
   it("refuses nested links during exact cleanup without touching their targets", async () => {

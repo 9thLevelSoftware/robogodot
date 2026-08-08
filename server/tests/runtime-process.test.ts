@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { spawn as nodeSpawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
-import { ProcessRunner } from "../src/runtime/process.js";
+import { captureWindowsProcessTree, parseWindowsProcessTable, ProcessRunner, verifyWindowsProcessTree } from "../src/runtime/process.js";
 
 function deferred<T = void>() { let resolve!: (value: T) => void; let reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function child(pid = 1234) {
@@ -331,6 +331,26 @@ describe("ProcessRunner", () => {
       await expect(value.runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/already/);
       expect(taskkill).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("fails closed when a reused root PID has a mismatched creation identity", async () => {
+    const snapshot = [{ pid: 1234, parentPid: 1, creationDate: "original" }];
+    await expect(verifyWindowsProcessTree(1234, 20, snapshot, async () => [{ pid: 1234, parentPid: 1, creationDate: "reused" }])).rejects.toThrow(/identity|creation/i);
+  });
+
+  it.each([
+    [{ pid: Number.NaN, parentPid: 1, creationDate: "root" }],
+    [{ pid: 1.5, parentPid: 1, creationDate: "root" }],
+    [{ pid: -1, parentPid: 1, creationDate: "root" }],
+    [{ pid: 1, parentPid: 0, creationDate: "root" }],
+    [{ pid: 1, parentPid: 1, creationDate: "" }],
+  ])("rejects malformed Windows process identity records %#", async (record) => {
+    await expect(captureWindowsProcessTree(1, 20, async () => [record as any])).rejects.toThrow(/identity|record|valid/i);
+  });
+
+  it("turns malformed PowerShell JSON into a predictable parser rejection", () => {
+    expect(() => parseWindowsProcessTable("{not-json", "")).toThrow(/invalid JSON/i);
+    expect(() => parseWindowsProcessTable(JSON.stringify({ ProcessId: 1234, ParentProcessId: 1, CreationDate: "" }), "")).toThrow(/identity|record/i);
   });
 
   it("clears process ownership at exit but drains split trailing UTF-8 before stop settles", async () => {
