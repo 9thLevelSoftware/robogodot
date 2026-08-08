@@ -1,10 +1,10 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, test, vi } from "vitest";
-import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, closeAllInOrder, createIsolatedGodotProject, launchWithPortRetry, liveTimeoutBudget, runCleanupSteps, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
+import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, closeAllInOrder, createIsolatedGodotProject, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
 
 describe("live Godot process support", () => {
   test.each([undefined, "original"])("setup failure attempts every pre-owned cleanup and restores environment exactly from %s", async initial => {
@@ -46,6 +46,64 @@ describe("live Godot process support", () => {
       await expect(readFile(join(isolated, "phase4", "fixture.gd"), "utf8")).resolves.toContain("extends Node");
       await expect(readFile(join(isolated, ".godot", "volatile"), "utf8")).rejects.toThrow();
     } finally { if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); }
+  });
+
+  test("rejects an existing symlinked addons directory without writing through it", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(sourceAddon);
+    const isolated = await mkdtemp(join(tmpdir(), "phase4-isolated-"));
+    const outside = await mkdtemp(join(tmpdir(), "phase4-addon-outside-"));
+    try {
+      await writeFile(join(sourceAddon, "plugin.cfg"), "[plugin]\n");
+      await symlink(outside, join(isolated, "addons"), "dir");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolated)).rejects.toThrow(/addons.*symlink/i);
+      await expect(readFile(join(outside, "plugin.cfg"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(isolated, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects an existing symlinked addon destination without overwriting its target", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(sourceAddon);
+    const isolated = await mkdtemp(join(tmpdir(), "phase4-isolated-"));
+    const outside = await mkdtemp(join(tmpdir(), "phase4-addon-outside-"));
+    try {
+      await writeFile(join(sourceAddon, "plugin.cfg"), "[plugin]\n"); await mkdir(join(isolated, "addons"));
+      await symlink(outside, join(isolated, "addons", "godot_control_mcp"), "dir");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolated)).rejects.toThrow(/addon destination.*symlink/i);
+      await expect(readFile(join(outside, "plugin.cfg"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(isolated, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
+  test("rejects non-directory addons paths and addon destinations without overwriting them", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(sourceAddon); await writeFile(join(sourceAddon, "plugin.cfg"), "[plugin]\n");
+    const isolatedAddonsFile = await mkdtemp(join(tmpdir(), "phase4-isolated-"));
+    const isolatedDestinationFile = await mkdtemp(join(tmpdir(), "phase4-isolated-"));
+    try {
+      await writeFile(join(isolatedAddonsFile, "addons"), "keep addons file");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolatedAddonsFile)).rejects.toThrow(/addons path.*directory/i);
+      await mkdir(join(isolatedDestinationFile, "addons"));
+      await writeFile(join(isolatedDestinationFile, "addons", "godot_control_mcp"), "keep destination file");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolatedDestinationFile)).rejects.toThrow(/addon destination.*directory/i);
+      await expect(readFile(join(isolatedDestinationFile, "addons", "godot_control_mcp"), "utf8")).resolves.toBe("keep destination file");
+    } finally {
+      await rm(isolatedAddonsFile, { recursive: true, force: true }); await rm(isolatedDestinationFile, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
+  test("refuses to remove an isolated root that became a symlink", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "phase4-cleanup-parent-"));
+    const outside = await mkdtemp(join(tmpdir(), "phase4-cleanup-outside-"));
+    const root = join(parent, "isolated");
+    try {
+      await writeFile(join(outside, "do-not-remove"), "preserve"); await symlink(outside, root, "dir");
+      await expect(removeVerifiedIsolatedProject(root)).rejects.toThrow(/isolated project root.*symlink/i);
+      await expect(readFile(join(outside, "do-not-remove"), "utf8")).resolves.toBe("preserve");
+    } finally {
+      await rm(parent, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true });
+    }
   });
   test("attempts every cleanup step and preserves the primary failure", async () => {
     const primary = new Error("assertion failed"); const calls: number[] = [];

@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { cp, mkdir, realpath, rm } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -10,21 +9,34 @@ import { createRuntimeService } from "../src/index.js";
 import { createLogger } from "../src/logger.js";
 import { createServer } from "../src/server.js";
 import { terminateWindowsProcessTree } from "../src/lsp/host.js";
-import { acquireWithCleanup, allocateLoopbackPort, createIsolatedGodotProject, runCleanupSteps, waitForPidExit, waitForProcessExit } from "./live-support.js";
+import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, createIsolatedGodotProject, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
 
 interface LaunchResult { sessionId: string; mode: "normal"; pid: number; startedAt: number; bridgeTransport?: "socket" | "file" }
 interface RuntimeSceneTree { sessionId: string; nodes: Array<{ path: string; name: string; type: string; depth: number }>; truncated: { nodes: boolean; depth: boolean } }
-interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ChildProcess; editorPort: number }
+interface ManagedEditor {
+  child: ChildProcess;
+  capture: ReturnType<typeof captureBoundedOutput>;
+  bridge: JsonRpcClient;
+  port: number;
+  diagnostics(): string;
+}
+interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ManagedEditor; editorPort: number }
 
 const godotPath = process.env.GODOT_PATH;
 const consumerProjectInput = process.env.GODOT_CONSUMER_PROJECT_PATH;
 const consumerScene = process.env.GODOT_CONSUMER_SCENE;
-const consumerInputsPresent = [consumerProjectInput, consumerScene, process.env.GODOT_CONSUMER_EXPECT_ROOT].some(value => value !== undefined);
+// GODOT_CONSUMER_EXPECT_ROOT is intentionally not consumed here. Task 5 must introduce and assert this optional variable when scene-tree success is required.
+const consumerInputsPresent = [consumerProjectInput, consumerScene].some(value => value !== undefined);
 const consumerDescribe = consumerInputsPresent ? describe : describe.skip;
 const fixtureDescribe = godotPath ? describe : describe.skip;
 const repository = resolve("..");
 const fixtureProjectSource = join(repository, "server", "tests", "fixtures", "godot_project", "phase5_3d");
 const token = "consumer-live-token-0123456789abcdef";
+const LAUNCH_ATTEMPTS = 3;
+const CONNECT_TIMEOUT_MS = 20_000;
+const TERMINATE_TIMEOUT_MS = 7_000;
+const KILL_TIMEOUT_MS = 2_000;
+const PREPARE_TIMEOUT_MS = liveTimeoutBudget({ attempts: LAUNCH_ATTEMPTS, connectMs: CONNECT_TIMEOUT_MS, terminateMs: TERMINATE_TIMEOUT_MS, reconnectMs: 0, marginMs: 5_000 });
 const EXPECTED_SCENE_TREE_FAILURE = {
   code: "godot_error",
   message: "Runtime bridge returned an invalid response.",
@@ -43,33 +55,117 @@ function validateConsumerConfiguration(): void {
   if (!isContainedResPath(consumerScene)) throw new Error("GODOT_CONSUMER_SCENE must be a contained res:// path.");
 }
 
+function redactedDiagnostics(editor: { capture: ReturnType<typeof captureBoundedOutput> }): string {
+  return editor.capture.diagnostics().replaceAll(token, "[redacted]");
+}
+
+function processGroupIsAlive(pid: number): boolean {
+  try { process.kill(-pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try { process.kill(-pid, signal); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // The exact-child signal below remains authoritative when macOS refuses a
+    // group signal after the leader has begun exiting; descendant liveness is
+    // still checked before the isolated project is removed.
+    if (code === "ESRCH" || code === "EPERM") return;
+    throw error;
+  }
+}
+
+async function terminateEditor(editor: ManagedEditor): Promise<void> {
+  const { child } = editor;
+  const pid = child.pid;
+  try {
+    editor.bridge.stop();
+    if (pid === undefined) {
+      if (child.exitCode === null) child.kill("SIGTERM");
+      await waitForProcessExit(child, TERMINATE_TIMEOUT_MS);
+      return;
+    }
+    if (process.platform === "win32") {
+      if (child.exitCode === null) {
+        try { await terminateWindowsProcessTree(pid, TERMINATE_TIMEOUT_MS); }
+        catch {
+          if (child.exitCode === null) child.kill("SIGTERM");
+        }
+        await waitForProcessExit(child, TERMINATE_TIMEOUT_MS);
+      }
+      await waitForPidExit(pid, TERMINATE_TIMEOUT_MS);
+      return;
+    }
+
+    if (processGroupIsAlive(pid)) signalProcessGroup(pid, "SIGTERM");
+    if (child.exitCode === null) child.kill("SIGTERM");
+    try {
+      if (child.exitCode === null) await waitForProcessExit(child, TERMINATE_TIMEOUT_MS);
+      await waitForPidExit(pid, TERMINATE_TIMEOUT_MS, processGroupIsAlive);
+    } catch (termError) {
+      try { signalProcessGroup(pid, "SIGKILL"); }
+      catch { if (child.exitCode === null) child.kill("SIGKILL"); }
+      if (child.exitCode === null) child.kill("SIGKILL");
+      try { await waitForProcessExit(child, KILL_TIMEOUT_MS); }
+      catch { throw termError; }
+      await waitForPidExit(pid, KILL_TIMEOUT_MS, processGroupIsAlive);
+    }
+  } finally {
+    editor.capture.dispose();
+  }
+}
+
 async function prepareLiveProject(sourceProject: string, godotBinary: string): Promise<LiveProject> {
   const isolatedProjectPath = await createIsolatedGodotProject(sourceProject);
+  let latestEditor: ManagedEditor | undefined;
   try {
-    const projectPath = await realpath(isolatedProjectPath);
-    await mkdir(join(projectPath, "addons"), { recursive: true });
-    await cp(join(repository, "addons", "godot_control_mcp"), join(projectPath, "addons", "godot_control_mcp"), { recursive: true });
-    const editorPort = await allocateLoopbackPort();
-    const editor = spawn(godotBinary, ["--editor", "--headless", "--path", projectPath], { env: { ...process.env, GODOT_MCP_TOKEN: token, GODOT_MCP_PORT: String(editorPort) }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    return { projectPath, isolatedProjectPath, editor, editorPort };
+    const { projectPath } = await installAddonIntoIsolatedProject(join(repository, "addons", "godot_control_mcp"), isolatedProjectPath);
+    const editor = await launchWithPortRetry({
+      attempts: LAUNCH_ATTEMPTS,
+      allocatePort: allocateLoopbackPort,
+      launch: (port): ManagedEditor => {
+        const child = spawn(godotBinary, ["--editor", "--headless", "--path", projectPath], {
+          env: { ...process.env, GODOT_MCP_TOKEN: token, GODOT_MCP_PORT: String(port) },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          detached: process.platform !== "win32",
+        });
+        if (!child.stdout || !child.stderr) throw new Error("Godot diagnostic pipes were not created.");
+        const capture = captureBoundedOutput(child.stdout, child.stderr);
+        const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${port}`, token, logger: createLogger("error") });
+        const managed: ManagedEditor = { child, capture, bridge, port, diagnostics: () => redactedDiagnostics({ capture }) };
+        latestEditor = managed;
+        bridge.start();
+        return managed;
+      },
+      waitUntilConnected: async (managed) => waitForProcessConnection({
+        child: managed.child,
+        isConnected: () => managed.bridge.getStatus().state === "connected",
+        diagnostics: managed.diagnostics,
+        timeoutMs: CONNECT_TIMEOUT_MS,
+      }),
+      terminate: async (managed) => terminateEditor(managed),
+      diagnostics: (managed) => managed.diagnostics(),
+      shouldRetry: (_error, managed) => /address already in use|ERR_ALREADY_IN_USE|could not listen[^\n]*error 22/i.test(managed.diagnostics()),
+    });
+    editor.bridge.stop();
+    return { projectPath, isolatedProjectPath: projectPath, editor, editorPort: editor.port };
   } catch (error) {
-    await rm(isolatedProjectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await runCleanupSteps(error, [async () => {
+      if (latestEditor) await terminateEditor(latestEditor);
+      await removeVerifiedIsolatedProject(isolatedProjectPath);
+    }]);
     throw error;
   }
 }
 
 async function cleanupLiveProject(liveProject: LiveProject | undefined): Promise<void> {
   if (!liveProject) return;
-  await runCleanupSteps(undefined, [
-    async () => {
-      const { editor } = liveProject;
-      if (process.platform === "win32" && editor.pid) await terminateWindowsProcessTree(editor.pid, 7_000).catch(() => editor.kill("SIGTERM"));
-      else if (editor.exitCode === null) editor.kill("SIGTERM");
-      await waitForProcessExit(editor, 7_000);
-      if (editor.pid) await waitForPidExit(editor.pid, 7_000);
-    },
-    async () => { await rm(liveProject.isolatedProjectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); },
-  ]);
+  await runCleanupSteps(undefined, [async () => {
+    await terminateEditor(liveProject.editor);
+    await removeVerifiedIsolatedProject(liveProject.isolatedProjectPath);
+  }]);
 }
 
 async function createHarness(liveProject: LiveProject, clientName: string) {
@@ -79,10 +175,15 @@ async function createHarness(liveProject: LiveProject, clientName: string) {
     const oldRuntime = process.env.GODOT_RUNTIME_PORT;
     owner.defer(async () => { hadRuntime ? process.env.GODOT_RUNTIME_PORT = oldRuntime! : delete process.env.GODOT_RUNTIME_PORT; });
     process.env.GODOT_RUNTIME_PORT = String(runtimePort);
-    const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${liveProject.editorPort}`, token, logger: createLogger("error"), heartbeatIntervalMs: 250, heartbeatTimeoutMs: 250 });
-    owner.defer(async () => { await bridge.stop(); });
+    const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${liveProject.editorPort}`, token, logger: createLogger("error") });
+    owner.defer(async () => { bridge.stop(); });
     bridge.start();
-    await expect.poll(() => bridge.getStatus().state, { timeout: 20_000, interval: 50 }).toBe("connected");
+    await waitForProcessConnection({
+      child: liveProject.editor.child,
+      isConnected: () => bridge.getStatus().state === "connected",
+      diagnostics: () => redactedDiagnostics(liveProject.editor),
+      timeoutMs: CONNECT_TIMEOUT_MS,
+    });
     const config = resolveConfig({ ...process.env, GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: liveProject.projectPath, GODOT_MCP_PORT: String(liveProject.editorPort), GODOT_RUNTIME_PORT: String(runtimePort) }, liveProject.projectPath, process.platform);
     const runtime = createRuntimeService(config, bridge);
     owner.defer(() => runtime.close());
@@ -136,7 +237,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
   beforeAll(async () => {
     validateConsumerConfiguration();
     consumerProject = await prepareLiveProject(resolve(consumerProjectInput!), godotPath!);
-  }, 30_000);
+  }, PREPARE_TIMEOUT_MS);
 
   afterAll(async () => { await cleanupLiveProject(consumerProject); });
 
@@ -192,7 +293,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
 fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
   beforeAll(async () => {
     fixtureProject = await prepareLiveProject(fixtureProjectSource, godotPath!);
-  }, 30_000);
+  }, PREPARE_TIMEOUT_MS);
 
   afterAll(async () => { await cleanupLiveProject(fixtureProject); });
 

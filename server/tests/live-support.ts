@@ -2,8 +2,8 @@ import type { Readable } from "node:stream";
 import type { EventEmitter } from "node:events";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { cp, mkdtemp, realpath, rm } from "node:fs/promises";
-import { relative, sep } from "node:path";
+import { cp, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 
 export interface OutputCapture {
@@ -45,6 +45,78 @@ export async function createIsolatedGodotProject(sourceRoot: string): Promise<st
   } catch (error) {
     await rm(created, { recursive: true, force: true }); throw error;
   }
+}
+
+function isContainedPath(root: string, candidate: string): boolean {
+  const child = relative(root, candidate);
+  return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+async function lstatIfPresent(path: string): Promise<Awaited<ReturnType<typeof lstat>> | undefined> {
+  try { return await lstat(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function assertDirectory(path: string, entry: Awaited<ReturnType<typeof lstat>>, label: string): void {
+  if (entry.isSymbolicLink()) throw new Error(`${label} must not be a symlink.`);
+  if (!entry.isDirectory()) throw new Error(`${label} must be a directory.`);
+}
+
+/** Install the test addon only after every mutable destination is verified beneath the isolated root. */
+export async function installAddonIntoIsolatedProject(sourceAddon: string, isolatedProjectPath: string): Promise<{ projectPath: string; addonPath: string }> {
+  const rootEntry = await lstat(isolatedProjectPath);
+  assertDirectory(isolatedProjectPath, rootEntry, "Isolated project root");
+  const projectPath = await realpath(isolatedProjectPath);
+  assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
+
+  const sourceEntry = await lstat(sourceAddon);
+  assertDirectory(sourceAddon, sourceEntry, "Addon source");
+  const sourcePath = await realpath(sourceAddon);
+  assertDirectory(sourcePath, await lstat(sourcePath), "Resolved addon source");
+
+  const addonsPath = join(projectPath, "addons");
+  let addonsEntry = await lstatIfPresent(addonsPath);
+  if (!addonsEntry) {
+    try { await mkdir(addonsPath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    addonsEntry = await lstat(addonsPath);
+  }
+  assertDirectory(addonsPath, addonsEntry, "Isolated project addons path");
+  const resolvedAddonsPath = await realpath(addonsPath);
+  if (!isContainedPath(projectPath, resolvedAddonsPath)) throw new Error("Resolved isolated project addons path must remain beneath the isolated project root.");
+  assertDirectory(resolvedAddonsPath, await lstat(resolvedAddonsPath), "Resolved isolated project addons path");
+
+  const addonPath = join(resolvedAddonsPath, basename(sourcePath));
+  if (!isContainedPath(projectPath, addonPath)) throw new Error("Addon destination must remain beneath the isolated project root.");
+  const existingAddon = await lstatIfPresent(addonPath);
+  if (existingAddon) {
+    assertDirectory(addonPath, existingAddon, "Addon destination");
+    const resolvedAddonPath = await realpath(addonPath);
+    if (!isContainedPath(projectPath, resolvedAddonPath)) throw new Error("Resolved addon destination must remain beneath the isolated project root.");
+    assertDirectory(resolvedAddonPath, await lstat(resolvedAddonPath), "Resolved addon destination");
+  }
+
+  await cp(sourcePath, addonPath, { recursive: true });
+  const installedAddon = await lstat(addonPath);
+  assertDirectory(addonPath, installedAddon, "Installed addon destination");
+  const resolvedInstalledAddon = await realpath(addonPath);
+  if (!isContainedPath(projectPath, resolvedInstalledAddon)) throw new Error("Resolved installed addon destination must remain beneath the isolated project root.");
+  assertDirectory(resolvedInstalledAddon, await lstat(resolvedInstalledAddon), "Resolved installed addon destination");
+  return { projectPath, addonPath: resolvedInstalledAddon };
+}
+
+export async function removeVerifiedIsolatedProject(isolatedProjectPath: string): Promise<void> {
+  const entry = await lstatIfPresent(isolatedProjectPath);
+  if (!entry) return;
+  assertDirectory(isolatedProjectPath, entry, "Isolated project root");
+  const projectPath = await realpath(isolatedProjectPath);
+  assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
+  await rm(projectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 export async function allocateLoopbackPort(): Promise<number> {
