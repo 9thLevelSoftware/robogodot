@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
 import { resolveConfig } from "../src/config.js";
 import { createRuntimeService } from "../src/index.js";
+import { ProcessRunner } from "../src/runtime/process.js";
 
 const processView = (running = true) => ({ childId: "child", pid: 42, startedAt: 100, running, exit: undefined, output: vi.fn().mockReturnValue({ records: [], next: 0, lost: 0, truncated: false }) });
 const options = { godotPath: "godot", projectPath: "game" };
@@ -188,6 +190,28 @@ describe("RuntimeSessionCoordinator", () => {
       expect(config.runtimePort).toBe(42001);
       expect(bootstrap.prepare).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 42001 }));
       expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ args: ["--runtime-config", "/tmp/a/config"], env: expect.objectContaining({ GODOT_RUNTIME_PORT: "42001" }), inheritEnv: false }));
+      await service.stop(session.id);
+    } finally { if (previous === undefined) delete process.env.GODOT_RUNTIME_PORT; else process.env.GODOT_RUNTIME_PORT = previous; }
+  });
+
+  it("overlays the resolved runtime port over ambient environment without an injected replacement environment", async () => {
+    const previous = process.env.GODOT_RUNTIME_PORT;
+    process.env.GODOT_RUNTIME_PORT = "49999";
+    try {
+      const config = resolveConfig({ GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const child = new EventEmitter() as EventEmitter & { pid: number; stdout: EventEmitter; stderr: EventEmitter; kill: ReturnType<typeof vi.fn>; exitCode: number | null; signalCode: NodeJS.Signals | null };
+      child.pid = 7777; child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = vi.fn(() => { child.exitCode = 0; child.emit("exit", 0, "SIGTERM"); child.stdout.emit("close"); child.stderr.emit("close"); return true; }); child.exitCode = null; child.signalCode = null;
+      const spawn = vi.fn(() => child);
+      const runner = new ProcessRunner({ spawn: spawn as any, validate: vi.fn().mockResolvedValue(undefined), verifyTree: vi.fn().mockResolvedValue(undefined) });
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "b".repeat(32), userRoot: "/tmp", sessionRoot: "/tmp/b", manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", "/tmp/b/config"] }), cleanup: vi.fn() };
+      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
+      const service = createRuntimeService(config, {} as any, { runner, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
+      const launching = service.launch("normal", {});
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+      child.emit("spawn");
+      const session = await launching;
+      expect(spawn.mock.calls[0]![2].env.GODOT_RUNTIME_PORT).toBe("42001");
+      expect(spawn.mock.calls[0]![2].env.GODOT_RUNTIME_PORT).not.toBe("49999");
       await service.stop(session.id);
     } finally { if (previous === undefined) delete process.env.GODOT_RUNTIME_PORT; else process.env.GODOT_RUNTIME_PORT = previous; }
   });

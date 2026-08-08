@@ -69,4 +69,20 @@ describe("public runtime process tools", () => {
       await h.close();
     }
   });
+
+  it("redacts a generated runtime token from a synchronous startup failure at the public boundary", async () => {
+    const token = "startup-token-012345678901234567890123456789";
+    const runner = new ProcessRunner({
+      spawn: vi.fn(() => { throw new Error(`spawn failed with ${token}`); }),
+      validate: vi.fn().mockResolvedValue(undefined),
+    } as any);
+    const runtime = new RuntimeSessionCoordinator({ runner, secret: () => token });
+    const h = await harness(runtime);
+    try {
+      const result = await h.client.callTool({ name: "godot_run_project", arguments: {} });
+      const body = JSON.stringify(result);
+      expect(body).not.toContain(token);
+      expect(body).toContain("spawn failed with [redacted]");
+    } finally { await h.close(); }
+  });
 });

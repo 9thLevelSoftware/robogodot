@@ -177,6 +177,25 @@ describe("ProcessRunner", () => {
     await failedRejection; vi.useRealTimers();
   }, 10_000);
 
+  it("retains one public stop ownership operation while a timed-out helper is still unresolved", async () => {
+    vi.useFakeTimers();
+    try {
+      const force = deferred();
+      const terminateTree = vi.fn().mockReturnValue(force.promise);
+      const value = await started(fixture({ terminateTree }));
+      const first = value.runner.stop(value.managed.childId);
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(first).rejects.toThrow(/force termination.*owned process tree/i);
+      const retry = value.runner.stop(value.managed.childId);
+      expect(terminateTree).toHaveBeenCalledOnce();
+      force.resolve();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(retry).rejects.toThrow(/force termination.*owned process tree/i);
+      expect(value.managed.running).toBe(true);
+      expect(value.managed.exit).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("handles a child error installed before missing-PID validation", async () => {
     const owned = childWithoutPid();
     owned.kill.mockImplementation(() => { queueMicrotask(() => owned.emit("error", new Error("late spawn failure"))); return true; });
@@ -184,6 +203,32 @@ describe("ProcessRunner", () => {
     await expect(runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/PID/);
     await new Promise((resolve) => setImmediate(resolve));
     expect(owned.listenerCount("error")).toBe(0); expect(owned.stdout.listenerCount("error")).toBe(0); expect(owned.stderr.listenerCount("error")).toBe(0);
+  });
+
+  it("retains a missing-PID failed start until bounded cleanup can prove the same child", async () => {
+    vi.useFakeTimers();
+    try {
+      const owned = childWithoutPid();
+      const terminateTree = vi.fn()
+        .mockRejectedValueOnce(new Error("missing PID cleanup unproven"))
+        .mockImplementationOnce(async (exact: any) => {
+          exact.exitCode = 137;
+          exact.emit("exit", null, "SIGKILL");
+          exact.stdout.emit("close");
+          exact.stderr.emit("close");
+        });
+      const verifyTree = vi.fn().mockResolvedValue(undefined);
+      const runner = new ProcessRunner({ spawn: vi.fn().mockReturnValue(owned), terminateTree, verifyTree, validate: vi.fn().mockResolvedValue(undefined) } as any);
+      await expect(runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/missing PID cleanup unproven|PID/);
+      await expect(runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/already/);
+      const retry = runner.stopCurrent();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(retry).resolves.toMatchObject({ forced: true });
+      expect(terminateTree).toHaveBeenCalledTimes(2);
+      expect(terminateTree.mock.calls[0]![0]).toBe(owned);
+      expect(terminateTree.mock.calls[1]![0]).toBe(owned);
+      expect(verifyTree).toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it("clears process ownership at exit but drains split trailing UTF-8 before stop settles", async () => {

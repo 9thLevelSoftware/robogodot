@@ -152,7 +152,8 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
       try { await client.prepare(prepared); } catch (error) { await bootstrap.cleanup(prepared); throw error; }
       let artifactsClosed = false;
       const closeArtifacts = async () => { if (artifactsClosed) return; await bootstrap.cleanup(prepared); artifactsClosed = true; };
-      const processOptions = { ...paths, args: [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...prepared.args, ...(options.args ?? [])], ...(serviceOptions.environment ? { env: serviceOptions.environment, inheritEnv: false as const } : {}) };
+      const runtimeEnvironment = { ...(serviceOptions.environment ?? {}), GODOT_RUNTIME_PORT: String(runtimePort) };
+      const processOptions = { ...paths, args: [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...prepared.args, ...(options.args ?? [])], env: runtimeEnvironment, ...(serviceOptions.environment ? { inheritEnv: false as const } : {}) };
       return {
         process: processOptions,
         close: closeArtifacts,

@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { join } from "node:path";
 import { tmpdir, platform } from "node:os";
 import { describe, expect, test, vi } from "vitest";
+import { captureWindowsProcessTree, verifyWindowsProcessTree } from "../src/runtime/process.js";
 import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject, closeAllInOrder, createIsolatedGodotProject, createMinimalGodotEnvironment, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
 
 describe("live Godot process support", () => {
@@ -34,6 +35,35 @@ describe("live Godot process support", () => {
     await expect(owned.close()).rejects.toThrow("runtime still alive");
     await expect(owned.close()).resolves.toBeUndefined();
     expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  test("retains the same suite owner and removes staging only after an editor-tree proof retry succeeds", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-suite-owner-source-"));
+    let isolated: string | undefined;
+    try {
+      await writeFile(join(source, "sentinel"), "must survive");
+      isolated = await createIsolatedGodotProject(source);
+      const calls: string[] = [];
+      let editorAttempts = 0;
+      const owner = await acquireWithCleanup(async cleanup => {
+        cleanup.defer(async () => { calls.push("runtime"); });
+        cleanup.defer(async () => {
+          calls.push("editor");
+          editorAttempts += 1;
+          if (editorAttempts === 1) throw new Error("editor tree proof unavailable");
+          await removeVerifiedIsolatedProject(isolated!);
+        });
+        return { close: () => cleanup.close() };
+      });
+      await expect(owner.close()).rejects.toThrow("editor tree proof unavailable");
+      await expect(readFile(join(isolated, "sentinel"), "utf8")).resolves.toBe("must survive");
+      await expect(owner.close()).resolves.toBeUndefined();
+      await expect(readFile(join(isolated, "sentinel"), "utf8")).rejects.toThrow();
+      expect(calls).toEqual(["editor", "runtime", "editor"]);
+    } finally {
+      if (isolated) await removeVerifiedIsolatedProject(isolated).catch(() => undefined);
+      await rm(source, { recursive: true, force: true });
+    }
   });
 
   test("attempts every MCP close in order and preserves the first error", async () => {
@@ -389,6 +419,27 @@ describe("live Godot process support", () => {
     const verifyTree = vi.fn(async () => undefined);
     await expect(terminateProcessTree({ child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: terminateTree, verifyWindowsProcessTree: verifyTree })).resolves.toBeUndefined();
     expect(terminateTree).not.toHaveBeenCalled(); expect(verifyTree).toHaveBeenCalledOnce();
+  });
+
+  test("default Windows proof tracks owned descendant identities instead of only leader disappearance", async () => {
+    const root = { pid: 1200, parentPid: 1, creationDate: "root" };
+    const child = { pid: 1201, parentPid: 1200, creationDate: "child" };
+    const grandchild = { pid: 1202, parentPid: 1201, creationDate: "grandchild" };
+    const snapshot = await captureWindowsProcessTree(1200, 100, async () => [root, child, grandchild]);
+    expect(snapshot).toEqual([root, child, grandchild]);
+    let alive = true;
+    const query = vi.fn(async () => alive ? [root] : []);
+    const pending = verifyWindowsProcessTree(1200, 20, snapshot, query);
+    await new Promise(resolve => setTimeout(resolve, 2));
+    alive = false;
+    await expect(pending).resolves.toBeUndefined();
+    expect(query).toHaveBeenCalled();
+  });
+
+  test("default Windows proof fails closed when owned descendants remain past its bounded deadline", async () => {
+    const root = { pid: 1300, parentPid: 1, creationDate: "root" };
+    const descendant = { pid: 1301, parentPid: 1300, creationDate: "descendant" };
+    await expect(verifyWindowsProcessTree(1300, 5, [root, descendant], async () => [descendant])).rejects.toThrow(/did not terminate|remains alive|deadline/i);
   });
 
   test("fails immediately when Godot exits before connecting", async () => {

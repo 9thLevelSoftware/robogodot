@@ -9,7 +9,7 @@ import { LspClient } from "../src/lsp/client.js";
 import { LspHost, terminateWindowsProcessTree } from "../src/lsp/host.js";
 import { LspSession } from "../src/lsp/session.js";
 import { createServer } from "../src/server.js";
-import { allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject as cleanupIsolatedProject, closeAllInOrder, createIsolatedGodotProject, launchWithPortRetry, liveTimeoutBudget, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection } from "./live-support.js";
+import { allocateLoopbackPort, captureBoundedOutput, closeAllInOrder, createIsolatedGodotProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection } from "./live-support.js";
 
 const godotPath = process.env.GODOT_PATH;
 const liveDescribe = godotPath ? describe : describe.skip;
@@ -18,6 +18,9 @@ let projectPath = sourceProjectPath;
 let isolatedProjectPath: string | undefined;
 let activeEditor: Launched | undefined;
 let activeRawChild: ChildProcess | undefined;
+interface SuiteOwner { close(): Promise<void> }
+const suiteOwners = new Set<SuiteOwner>();
+function retainSuiteOwner(close: () => Promise<void>): SuiteOwner { const owner: SuiteOwner = { async close() { await close(); suiteOwners.delete(owner); } }; suiteOwners.add(owner); return owner; }
 const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, proofMs: process.platform === "win32" ? 7_000 : 0, reconnectMs: 0, marginMs: 5_000 });
 
 type Launched = { child: ChildProcess; capture: ReturnType<typeof captureBoundedOutput>; port: number };
@@ -76,8 +79,22 @@ async function call<T extends Record<string, unknown>>(client: Client, name: str
 }
 
 liveDescribe("Phase 4 live Godot 4.6 LSP acceptance (set GODOT_PATH to enable)", () => {
-  beforeAll(async () => { isolatedProjectPath = await createIsolatedGodotProject(sourceProjectPath); projectPath = resolve(isolatedProjectPath); });
-  afterAll(async () => { if (isolatedProjectPath) await cleanupIsolatedProject(isolatedProjectPath, async () => { if (activeEditor) await terminateEditor(activeEditor); else if (activeRawChild) { await terminateProcessTree({ child: activeRawChild, pid: activeRawChild.pid, platform: globalThis.process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); activeRawChild = undefined; } }); }, TEARDOWN_TIMEOUT_MS);
+  beforeAll(async () => {
+    isolatedProjectPath = await createIsolatedGodotProject(sourceProjectPath); projectPath = resolve(isolatedProjectPath);
+    retainSuiteOwner(async () => {
+      if (activeEditor) { await terminateEditor(activeEditor); activeEditor = undefined; }
+      else if (activeRawChild) {
+        await terminateProcessTree({ child: activeRawChild, pid: activeRawChild.pid, platform: globalThis.process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+        activeRawChild = undefined;
+      }
+      await removeVerifiedIsolatedProject(isolatedProjectPath!);
+    });
+  });
+  afterAll(async () => {
+    let first: unknown;
+    for (const owner of [...suiteOwners].reverse()) { try { await owner.close(); } catch (error) { first ??= error; } }
+    if (first !== undefined || suiteOwners.size > 0) throw first ?? new Error("Editor/runtime cleanup ownership remains unproven; preserving staged project.");
+  });
   test("attaches through public MCP and exposes honest editor intelligence", async () => {
     let editor: Launched | undefined; let harness: Awaited<ReturnType<typeof mcpHarness>> | undefined; let primaryFailure: unknown;
     const diagnosticPath = resolve(projectPath, "phase4/diagnostic_error.gd");

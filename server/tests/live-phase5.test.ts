@@ -11,7 +11,7 @@ import { createRuntimeService } from "../src/index.js";
 import { createLogger } from "../src/logger.js";
 import { createServer } from "../src/server.js";
 import { terminateWindowsProcessTree } from "../src/lsp/host.js";
-import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject as cleanupIsolatedProject, createIsolatedGodotProject, createMinimalGodotEnvironment, launchWithPortRetry, liveTimeoutBudget, runCleanupSteps, terminateProcessTree, waitForPidExit } from "./live-support.js";
+import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, createIsolatedGodotProject, createMinimalGodotEnvironment, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit } from "./live-support.js";
 
 const godotPath = process.env.GODOT_PATH;
 const sourceProject = resolve(process.env.GODOT_PROJECT_PATH ?? "../tests/fixtures/godot_project");
@@ -20,6 +20,7 @@ const token = "phase5-live-token-0123456789abcdef";
 const liveDescribe = godotPath ? describe : describe.skip;
 let projectPath = sourceProject, isolated: string | undefined, editor: ChildProcess | undefined, capture: ReturnType<typeof captureBoundedOutput> | undefined, childEnvironment: NodeJS.ProcessEnv | undefined;
 let editorPort = 0, runtimePort = 0, dapPort = 0, remoteDebugPort = 0;
+let editorOwner: SuiteOwner | undefined;
 interface SuiteOwner { close(): Promise<void> }
 const suiteOwners = new Set<SuiteOwner>();
 function retainSuiteOwner(close: () => Promise<void>): SuiteOwner { const owner: SuiteOwner = { async close() { await close(); suiteOwners.delete(owner); } }; suiteOwners.add(owner); return owner; }
@@ -28,6 +29,13 @@ const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, termi
 liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => {
   beforeAll(async () => {
     isolated = await createIsolatedGodotProject(sourceProject); projectPath = resolve(isolated);
+    editorOwner = retainSuiteOwner(async () => {
+      if (editor) {
+        await terminateProcessTree({ child: editor, pid: editor.pid, platform: process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+        capture?.dispose(); editor = undefined;
+      }
+      await removeVerifiedIsolatedProject(isolated!);
+    });
     await mkdir(join(projectPath, "addons"), { recursive: true });
     await cp(join(repository, "addons", "godot_control_mcp"), join(projectPath, "addons", "godot_control_mcp"), { recursive: true });
     [editorPort, runtimePort, dapPort, remoteDebugPort] = await Promise.all([allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort()]);
@@ -35,7 +43,14 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     editor = spawn(godotPath!, ["--editor", "--headless", "--path", projectPath, "--dap-port", String(dapPort), "--debug-server", `tcp://127.0.0.1:${remoteDebugPort}`], { env: childEnvironment, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     capture = captureBoundedOutput(editor.stdout!, editor.stderr!, 16_384, [token]);
   }, 30_000);
-  afterAll(async () => { for (const owner of [...suiteOwners]) { try { await owner.close(); } catch { /* preserve staging when ownership remains unproven */ } } if (suiteOwners.size > 0) throw new Error("Runtime cleanup ownership remains unproven; preserving staged project."); if (isolated) await cleanupIsolatedProject(isolated, async () => { if (!editor) return; await terminateProcessTree({ child: editor, pid: editor.pid, platform: process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); capture?.dispose(); }); }, TEARDOWN_TIMEOUT_MS);
+  afterAll(async () => {
+    let first: unknown;
+    for (const owner of [...suiteOwners].reverse()) {
+      if (owner === editorOwner && suiteOwners.size > 1) continue;
+      try { await owner.close(); } catch (error) { first ??= error; }
+    }
+    if (first !== undefined || suiteOwners.size > 0) throw first ?? new Error("Runtime/editor cleanup ownership remains unproven; preserving staged project.");
+  }, TEARDOWN_TIMEOUT_MS);
 
   async function harness() {
     const acquired = await acquireWithCleanup(async owner => {

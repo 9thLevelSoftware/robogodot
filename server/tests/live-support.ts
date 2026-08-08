@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { captureWindowsProcessTree as captureOwnedWindowsProcessTree, terminateWindowsProcessTree as taskkillWindowsProcessTree, verifyWindowsProcessTree as proveOwnedWindowsProcessTree, type WindowsProcessIdentity } from "../src/runtime/process.js";
 
 export interface OutputCapture {
   diagnostics(): string;
@@ -377,6 +378,7 @@ export async function terminateProcessTree(options: {
   isGroupAlive?: (pid: number) => boolean;
   signalGroup?: (pid: number, signal: NodeJS.Signals) => void;
   terminateWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<void>;
+  captureWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<readonly WindowsProcessIdentity[]>;
   /** Explicit tree-identity proof, not merely leader PID absence. */
   verifyWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<void>;
 }): Promise<void> {
@@ -396,14 +398,20 @@ export async function terminateProcessTree(options: {
   const isGroupAlive = options.isGroupAlive ?? defaultGroupIsAlive;
   const signalGroup = options.signalGroup ?? defaultSignalGroup;
   if (platform === "win32") {
-    if (!options.verifyWindowsProcessTree) throw new Error("Windows process-tree termination proof is unavailable.");
-    if (options.child.exitCode !== null) {
-      await options.verifyWindowsProcessTree(pid, options.terminateMs);
+    const injectedVerifier = options.verifyWindowsProcessTree;
+    if (injectedVerifier) {
+      if (options.child.exitCode !== null) { await injectedVerifier(pid, options.terminateMs); return; }
+      const terminate = options.terminateWindowsProcessTree;
+      if (!terminate) throw new Error("Windows process-tree termination proof is unavailable.");
+      await terminate(pid, options.terminateMs);
+      await injectedVerifier(pid, options.terminateMs);
+      await waitForChildAndGroup(options.child, pid, options.killMs, options.isGroupAlive ?? defaultPidIsAlive);
       return;
     }
-    if (!options.terminateWindowsProcessTree) throw new Error("Windows process-tree termination proof is unavailable.");
-    await options.terminateWindowsProcessTree(pid, options.terminateMs);
-    await options.verifyWindowsProcessTree(pid, options.terminateMs);
+    const capture = options.captureWindowsProcessTree ?? captureOwnedWindowsProcessTree;
+    const proof = await capture(pid, options.terminateMs);
+    if (options.child.exitCode === null) await (options.terminateWindowsProcessTree ?? taskkillWindowsProcessTree)(pid, options.terminateMs);
+    await proveOwnedWindowsProcessTree(pid, options.terminateMs, proof);
     await waitForChildAndGroup(options.child, pid, options.killMs, options.isGroupAlive ?? defaultPidIsAlive);
     return;
   }

@@ -6,9 +6,13 @@ import { randomUUID } from "node:crypto";
 import { OutputRing, type OutputPage } from "./output-ring.js";
 import { PROCESS_FORCE_STOP_MS, PROCESS_GRACEFUL_STOP_MS, PROCESS_OUTPUT_DRAIN_MS, PROCESS_START_TIMEOUT_MS } from "./limits.js";
 const TREE_PROOF_RESERVE_MS = 1_000;
+const windowsTreeSnapshots = new WeakMap<object, readonly WindowsProcessIdentity[]>();
 
 type RuntimeChild = Pick<ChildProcess, "pid" | "stdout" | "stderr" | "on" | "once" | "off" | "kill" | "exitCode" | "signalCode">;
 type SpawnOptions = { cwd: string; env: NodeJS.ProcessEnv; shell: false; windowsHide: true; detached: boolean; stdio: ["ignore", "pipe", "pipe"] };
+
+export interface WindowsProcessIdentity { pid: number; parentPid: number; creationDate: string }
+export type WindowsProcessQuery = (timeoutMs: number) => Promise<readonly WindowsProcessIdentity[]>;
 
 export interface ProcessStartOptions {
   godotPath: string;
@@ -33,6 +37,7 @@ export interface ProcessRunnerDependencies {
   spawn?: (command: string, args: string[], options: SpawnOptions) => RuntimeChild;
   terminateTree?: (child: RuntimeChild, timeoutMs: number) => Promise<void>;
   verifyTree?: (child: RuntimeChild, timeoutMs: number) => Promise<void>;
+  captureTree?: (pid: number, timeoutMs: number) => Promise<readonly WindowsProcessIdentity[]>;
   validate?: (options: ProcessStartOptions) => Promise<void>;
   now?: () => number;
   setTimer?: typeof setTimeout;
@@ -42,9 +47,9 @@ export interface ProcessRunnerDependencies {
 
 interface Owned {
   childId: string; child: RuntimeChild; pid: number | undefined; startedAt: number; ring: OutputRing;
-  running: boolean; treeProven: boolean; exit?: ProcessExit; detachAll: () => void; beginDrain: () => void; exited: Promise<void>; resolveExited: () => void;
+  running: boolean; treeProven: boolean; exit?: ProcessExit; redact: (value: string) => string; detachAll: () => void; beginDrain: () => void; exited: Promise<void>; resolveExited: () => void;
   drained: Promise<void>; resolveDrained: () => void;
-  stopping: Promise<StopResult> | undefined;
+  stopping: Promise<StopResult> | undefined; pendingOperation: Promise<void> | undefined; stopSettled: boolean; treeSnapshotPromise?: Promise<readonly WindowsProcessIdentity[] | undefined>;
 }
 
 export class ProcessRunner {
@@ -58,6 +63,7 @@ export class ProcessRunner {
       spawn: dependencies.spawn ?? ((command, args, options) => nodeSpawn(command, args, options)),
       terminateTree: dependencies.terminateTree ?? terminateTree,
       verifyTree: dependencies.verifyTree ?? verifyTreeTermination,
+      captureTree: dependencies.captureTree ?? ((pid, timeoutMs) => captureWindowsProcessTree(pid, timeoutMs)),
       validate: dependencies.validate ?? validate,
       now: dependencies.now ?? Date.now,
       setTimer: dependencies.setTimer ?? setTimeout,
@@ -75,10 +81,15 @@ export class ProcessRunner {
       if ([...this.owned.values()].some(owned => owned.running || !owned.treeProven)) throw new Error("A managed process is already running or awaiting process-tree cleanup.");
       const argv = ["--path", options.projectPath, ...(options.scene ? [options.scene] : []), ...(options.args ?? [])];
       const environment = options.inheritEnv === false ? { ...(options.env ?? {}) } : { ...process.env, ...options.env };
-      const child = this.deps.spawn(options.godotPath, argv, {
-        cwd: options.projectPath, env: environment, shell: false,
-        windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-      });
+      let child: RuntimeChild;
+      try {
+        child = this.deps.spawn(options.godotPath, argv, {
+          cwd: options.projectPath, env: environment, shell: false,
+          windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        throw redactedError(error, startupSecrets(options, environment));
+      }
       const owned = this.install(child, this.deps.childId(), child.pid, this.deps.now(), [environment.GODOT_MCP_TOKEN, environment.GODOT_RUNTIME_TOKEN]);
       this.current = owned;
       this.owned.set(owned.childId, owned);
@@ -88,7 +99,8 @@ export class ProcessRunner {
         throw new Error("Spawned process did not provide diagnostic pipes.");
       }
       if (child.pid === undefined) {
-        await this.cleanupInvalidChild(owned);
+        try { await this.cleanupFailedStart(owned); }
+        catch (cleanupError) { throw new AggregateError([new Error("Spawned process did not provide a PID."), cleanupError], `Managed process cleanup failed: Spawned process did not provide a PID. ${errorMessage(cleanupError)}`); }
         throw new Error("Spawned process did not provide a PID.");
       }
       try { await this.waitForSpawn(owned); }
@@ -96,10 +108,10 @@ export class ProcessRunner {
         if (!owned.treeProven) {
           try { await this.cleanupFailedStart(owned); }
           catch (cleanupError) {
-            throw new AggregateError([error, cleanupError], `${errorMessage(error)} Cleanup failed: ${errorMessage(cleanupError)}`);
+            throw new AggregateError([redactedError(error, owned.redact), redactedError(cleanupError, owned.redact)], `${owned.redact(errorMessage(error))} Cleanup failed: ${owned.redact(errorMessage(cleanupError))}`);
           }
         }
-        throw error;
+        throw redactedError(error, owned.redact);
       }
       return this.publicView(owned);
     } finally { this.starting = false; }
@@ -111,9 +123,10 @@ export class ProcessRunner {
       return owned ? owned.drained.then(() => ({ childId, alreadyStopped: true, graceful: false, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) })) : Promise.resolve({ childId, alreadyStopped: true, graceful: false, forced: false });
     }
     if (!owned.stopping) {
+      owned.stopSettled = false;
       const stopping = this.performStop(owned);
       owned.stopping = stopping;
-      void stopping.then(() => { if (owned.stopping === stopping) owned.stopping = undefined; }, () => { if (owned.stopping === stopping) owned.stopping = undefined; });
+      void stopping.then(() => { owned.stopSettled = true; if (owned.stopping === stopping && !owned.pendingOperation) owned.stopping = undefined; }, () => { owned.stopSettled = true; if (owned.stopping === stopping && !owned.pendingOperation) owned.stopping = undefined; });
     }
     return owned.stopping;
   }
@@ -129,7 +142,13 @@ export class ProcessRunner {
     let resolveExited!: () => void; let resolveDrained!: () => void;
     const exited = new Promise<void>((resolve) => { resolveExited = resolve; });
     const drained = new Promise<void>((resolve) => { resolveDrained = resolve; });
-    const owned: Owned = { childId, child, pid, startedAt, ring, running: true, treeProven: false, detachAll: () => {}, beginDrain: () => {}, exited, resolveExited, drained, resolveDrained, stopping: undefined };
+    const owned: Owned = { childId, child, pid, startedAt, ring, running: true, treeProven: false, redact, detachAll: () => {}, beginDrain: () => {}, exited, resolveExited, drained, resolveDrained, stopping: undefined, pendingOperation: undefined, stopSettled: false };
+    if (process.platform === "win32" && pid !== undefined) {
+      owned.treeSnapshotPromise = this.deps.captureTree(pid, PROCESS_START_TIMEOUT_MS).then(snapshot => {
+        windowsTreeSnapshots.set(child, snapshot);
+        return snapshot;
+      }).catch(() => undefined);
+    }
     const finalized: Record<"stdout" | "stderr", boolean> = { stdout: child.stdout === null, stderr: child.stderr === null };
     const closed: Record<"stdout" | "stderr", boolean> = { stdout: child.stdout === null, stderr: child.stderr === null };
     let drainTimer: ReturnType<typeof setTimeout> | undefined; let drainedDone = false;
@@ -139,6 +158,9 @@ export class ProcessRunner {
       const message = redact(error.message);
       ring.append("stderr", Buffer.from(message), this.deps.now());
       if (!owned.exit) owned.exit = { code: null, signal: null, at: this.deps.now(), error: message };
+      if (owned.pid === undefined && owned.running) {
+        owned.running = false; owned.treeProven = true; if (this.current === owned) this.current = undefined; owned.resolveExited(); owned.beginDrain();
+      }
     };
     const finishStream = (stream: "stdout" | "stderr") => {
       if (finalized[stream]) return; finalized[stream] = true; ring.finish(stream, this.deps.now());
@@ -187,7 +209,7 @@ export class ProcessRunner {
         error ? reject(error) : resolve();
       };
       const onSpawn = () => finish();
-      const onError = (error: Error) => finish(error);
+      const onError = (error: Error) => finish(redactedError(error, owned.redact));
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => finish(new Error(`Managed process exited during startup (code ${String(code)}, signal ${String(signal)}).`));
       owned.child.once("spawn", onSpawn); owned.child.once("error", onError); owned.child.once("exit", onExit);
       if (!settled) timer = this.deps.setTimer(() => finish(new Error("Managed process did not start within 15 seconds.")), PROCESS_START_TIMEOUT_MS);
@@ -195,6 +217,7 @@ export class ProcessRunner {
   }
 
   private async performStop(owned: Owned): Promise<StopResult> {
+    if (process.platform === "win32") return this.performWindowsStop(owned);
     const deadline = Date.now() + PROCESS_GRACEFUL_STOP_MS + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
     if (!owned.running) {
       try {
@@ -204,7 +227,7 @@ export class ProcessRunner {
       } catch (proofError) {
         const retryDeadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
         try {
-          await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(retryDeadline), "Force termination timed out before the owned process tree was proven gone.");
+          await this.ownedOperation(owned, () => this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(retryDeadline), "Force termination timed out before the owned process tree was proven gone.");
           await this.proveTree(owned, remaining(retryDeadline));
           await owned.drained;
           return { childId: owned.childId, alreadyStopped: false, graceful: false, forced: true, ...(owned.exit ? { exit: owned.exit } : {}) };
@@ -212,32 +235,61 @@ export class ProcessRunner {
       }
     }
     let forced = false;
-    try {
-      owned.child.kill("SIGTERM");
-      if (await this.waitExit(owned, PROCESS_GRACEFUL_STOP_MS)) {
+    owned.child.kill("SIGTERM");
+    if (await this.waitExit(owned, PROCESS_GRACEFUL_STOP_MS)) {
+      try {
+        await this.proveTree(owned, remaining(deadline));
+        await owned.drained;
+        return { childId: owned.childId, alreadyStopped: false, graceful: true, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) };
+      } catch { forced = true; }
+    }
+    forced = true;
+    const forceBudget = remaining(deadline);
+    if (forceBudget <= 0) throw new Error("Process-tree termination deadline expired before escalation.");
+    await this.ownedOperation(owned, () => this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), forceBudget, "Force termination timed out before the owned process tree was proven gone.");
+    const exitBudget = remaining(deadline);
+    if (owned.running && !await this.waitExit(owned, exitBudget)) throw new Error("Force termination completed but exact-child exit was not confirmed before the process-tree deadline.");
+    await this.proveTree(owned, remaining(deadline));
+    await owned.drained;
+    return { childId: owned.childId, alreadyStopped: false, graceful: false, forced, ...(owned.exit ? { exit: owned.exit } : {}) };
+  }
+
+  private async performWindowsStop(owned: Owned): Promise<StopResult> {
+    const deadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
+    if (!owned.running) {
+      try {
+        await this.proveTree(owned, remaining(deadline));
+        await owned.drained;
+        return { childId: owned.childId, alreadyStopped: true, graceful: false, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) };
+      } catch (proofError) {
+        const retryDeadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
         try {
-          await this.proveTree(owned, remaining(deadline));
+          await this.ensureWindowsTreeSnapshot(owned, remaining(retryDeadline));
+          await this.ownedOperation(owned, () => this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(retryDeadline), "Windows taskkill timed out before the owned process tree was proven gone.");
+          if (owned.running && !await this.waitExit(owned, remaining(retryDeadline))) throw new Error("Windows taskkill completed but exact-child exit was not confirmed before the process-tree deadline.");
+          await this.proveTree(owned, remaining(retryDeadline));
           await owned.drained;
-          return { childId: owned.childId, alreadyStopped: false, graceful: true, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) };
-        } catch { forced = true; }
+          return { childId: owned.childId, alreadyStopped: false, graceful: false, forced: true, ...(owned.exit ? { exit: owned.exit } : {}) };
+        } catch (cleanupError) { throw new AggregateError([proofError, cleanupError], "Windows process-tree cleanup remained unproven after leader exit."); }
       }
-      forced = true;
-      const forceBudget = remaining(deadline);
-      if (forceBudget <= 0) throw new Error("Process-tree termination deadline expired before escalation.");
-      await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), forceBudget, "Force termination timed out before the owned process tree was proven gone.");
-      const exitBudget = remaining(deadline);
-      if (owned.running && !await this.waitExit(owned, exitBudget)) throw new Error("Force termination completed but exact-child exit was not confirmed before the process-tree deadline.");
-      await this.proveTree(owned, remaining(deadline));
-      await owned.drained;
-      return { childId: owned.childId, alreadyStopped: false, graceful: false, forced, ...(owned.exit ? { exit: owned.exit } : {}) };
-    } finally { /* exit, tree proof, and drain listeners remain until confirmed completion */ }
+    }
+    const forceBudget = remaining(deadline);
+    if (forceBudget <= 0) throw new Error("Windows process-tree termination deadline expired before taskkill.");
+    await this.ensureWindowsTreeSnapshot(owned, forceBudget);
+    await this.ownedOperation(owned, () => this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), forceBudget, "Windows taskkill timed out before the owned process tree was proven gone.");
+    if (owned.running && !await this.waitExit(owned, remaining(deadline))) throw new Error("Windows taskkill completed but exact-child exit was not confirmed before the process-tree deadline.");
+    await this.proveTree(owned, remaining(deadline));
+    await owned.drained;
+    return { childId: owned.childId, alreadyStopped: false, graceful: false, forced: true, ...(owned.exit ? { exit: owned.exit } : {}) };
   }
 
   private async cleanupFailedStart(owned: Owned): Promise<void> {
     const deadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
+    if (process.platform === "win32" && owned.pid !== undefined) await this.ensureWindowsTreeSnapshot(owned, remaining(deadline));
     try { owned.child.kill("SIGTERM"); } catch { /* best effort */ }
+    if (owned.pid === undefined) await Promise.resolve();
     if (owned.running) {
-      await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(deadline), "Startup process-tree cleanup timed out before proof.");
+      await this.ownedOperation(owned, () => this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(deadline), "Startup process-tree cleanup timed out before proof.");
       if (owned.running && !await this.waitExit(owned, remaining(deadline))) throw new Error("Startup cleanup completed but exact-child exit was not confirmed before the process-tree deadline.");
     }
     await this.proveTree(owned, remaining(deadline));
@@ -247,14 +299,37 @@ export class ProcessRunner {
   private async proveTree(owned: Owned, timeoutMs: number): Promise<void> {
     if (owned.treeProven) return;
     if (timeoutMs <= 0) throw new Error("Process-tree termination deadline expired before proof.");
-    await this.withDeadline(this.deps.verifyTree(owned.child, timeoutMs), timeoutMs, "Process-tree termination proof timed out.");
+    if (process.platform === "win32") await this.ensureWindowsTreeSnapshot(owned, timeoutMs);
+    await this.ownedOperation(owned, () => this.deps.verifyTree(owned.child, timeoutMs), timeoutMs, "Process-tree termination proof timed out.");
     owned.treeProven = true;
     owned.beginDrain();
   }
 
-  private async cleanupInvalidChild(owned: Owned): Promise<void> {
-    try { owned.child.kill("SIGTERM"); } catch { /* best effort for malformed spawn result */ }
-    owned.running = false; owned.treeProven = true; if (this.current === owned) this.current = undefined; owned.resolveExited(); owned.beginDrain(); await owned.drained;
+  private async ensureWindowsTreeSnapshot(owned: Owned, timeoutMs: number): Promise<void> {
+    if (process.platform !== "win32") return;
+    if (windowsTreeSnapshots.has(owned.child)) return;
+    if (owned.pid === undefined) throw new Error("Cannot prove a Windows process tree without a PID.");
+    if (owned.treeSnapshotPromise) {
+      await this.withDeadline(owned.treeSnapshotPromise, timeoutMs, "Windows process-tree identity capture timed out.").catch(() => undefined);
+      delete owned.treeSnapshotPromise;
+      if (windowsTreeSnapshots.has(owned.child)) return;
+    }
+    const capture = this.deps.captureTree(owned.pid, timeoutMs);
+    owned.treeSnapshotPromise = capture;
+    const snapshot = await this.withDeadline(capture, timeoutMs, "Windows process-tree identity capture timed out.");
+    if (snapshot === false || !snapshot.length) throw new Error("Windows process-tree identity capture was inconclusive.");
+    windowsTreeSnapshots.set(owned.child, snapshot);
+    delete owned.treeSnapshotPromise;
+  }
+
+  private async ownedOperation(owned: Owned, operation: () => Promise<void>, timeoutMs: number, message: string): Promise<void> {
+    let pending: Promise<void>;
+    try { pending = Promise.resolve(operation()); }
+    catch (error) { throw error; }
+    owned.pendingOperation = pending;
+    const clear = () => { if (owned.pendingOperation === pending) { owned.pendingOperation = undefined; if (owned.stopSettled) owned.stopping = undefined; } };
+    void pending.then(clear, clear);
+    await this.withDeadline(pending, timeoutMs, message);
   }
 
   private waitExit(owned: Owned, milliseconds: number): Promise<boolean> {
@@ -280,11 +355,81 @@ export class ProcessRunner {
 
 function remaining(deadline: number): number { return Math.max(0, deadline - Date.now()); }
 
-async function verifyTreeTermination(child: RuntimeChild, _timeoutMs: number): Promise<void> {
+export async function captureWindowsProcessTree(pid: number, timeoutMs: number, query: WindowsProcessQuery = defaultWindowsProcessQuery): Promise<readonly WindowsProcessIdentity[]> {
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error("Cannot capture a Windows process tree without a valid PID.");
+  const records = await query(timeoutMs);
+  const byParent = new Map<number, WindowsProcessIdentity[]>();
+  for (const record of records) {
+    if (!Number.isInteger(record.pid) || !Number.isInteger(record.parentPid) || !record.creationDate) throw new Error("Windows process identity records are incomplete.");
+    const children = byParent.get(record.parentPid) ?? [];
+    children.push(record); byParent.set(record.parentPid, children);
+  }
+  const root = records.find(record => record.pid === pid);
+  if (!root) throw new Error(`Windows process ${pid} was not present during owned-tree capture.`);
+  const result: WindowsProcessIdentity[] = []; const pending = [root]; const seen = new Set<number>();
+  while (pending.length) {
+    const current = pending.shift()!;
+    if (seen.has(current.pid)) continue;
+    seen.add(current.pid); result.push(current);
+    pending.push(...(byParent.get(current.pid) ?? []));
+  }
+  return result;
+}
+
+export async function verifyWindowsProcessTree(pid: number, timeoutMs: number, snapshot: readonly WindowsProcessIdentity[], query: WindowsProcessQuery = defaultWindowsProcessQuery): Promise<void> {
+  if (!snapshot.length) throw new Error("Windows process-tree proof has no owned identities.");
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (true) {
+    const current = await query(Math.max(1, deadline - Date.now()));
+    const alive = snapshot.filter(identity => current.some(record => record.pid === identity.pid && record.creationDate === identity.creationDate));
+    if (alive.length === 0) return;
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error(`Windows owned process tree ${pid} remains alive after taskkill.`);
+    await new Promise(resolve => setTimeout(resolve, Math.min(25, left)));
+  }
+}
+
+async function defaultWindowsProcessQuery(timeoutMs: number): Promise<readonly WindowsProcessIdentity[]> {
+  const script = "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Json -Compress";
+  const helper = nodeSpawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] } as any) as any;
+  return new Promise((resolve, reject) => {
+    let stdout = ""; let stderr = ""; let settled = false;
+    const timer = setTimeout(() => { try { helper.kill(); } catch { /* best effort */ } finish(new Error(`Windows process query timed out after ${timeoutMs} ms.`)); }, timeoutMs);
+    const finish = (error?: Error) => {
+      if (settled) return; settled = true; clearTimeout(timer); helper.stdout?.off("data", onStdout); helper.stderr?.off("data", onStderr); helper.off("error", onError); helper.off("exit", onExit);
+      error ? reject(error) : resolve(parseWindowsProcessTable(stdout, stderr));
+    };
+    const onStdout = (chunk: Buffer) => { stdout += chunk.toString("utf8"); };
+    const onStderr = (chunk: Buffer) => { stderr += chunk.toString("utf8"); };
+    const onError = (error: Error) => finish(error);
+    const onExit = (code: number | null) => finish(code === 0 ? undefined : new Error(`Windows process query exited with code ${String(code)}: ${stderr.trim()}`));
+    helper.stdout?.on("data", onStdout); helper.stderr?.on("data", onStderr); helper.once("error", onError); helper.once("exit", onExit);
+  });
+}
+
+function parseWindowsProcessTable(stdout: string, stderr: string): readonly WindowsProcessIdentity[] {
+  if (!stdout.trim()) { if (stderr.trim()) throw new Error(`Windows process query returned no records: ${stderr.trim()}`); return []; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout); } catch (error) { throw new Error(`Windows process query returned invalid JSON: ${errorMessage(error)}`); }
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  return rows.map(row => {
+    const record = row as Record<string, unknown>;
+    const pid = Number(record.ProcessId); const parentPid = Number(record.ParentProcessId); const creationDate = String(record.CreationDate ?? "");
+    return { pid, parentPid, creationDate };
+  });
+}
+
+async function verifyTreeTermination(child: RuntimeChild, timeoutMs: number): Promise<void> {
   if (child.pid === undefined) throw new Error("Cannot prove a process tree without a PID.");
-  if (process.platform === "win32") throw new Error("Windows process-tree termination proof is unavailable.");
+  if (process.platform === "win32") {
+    const snapshot = windowsTreeSnapshots.get(child);
+    if (!snapshot) throw new Error("Windows process-tree termination proof has no owned identity snapshot.");
+    await verifyWindowsProcessTree(child.pid, timeoutMs, snapshot);
+    return;
+  }
   if (isProcessGroupAlive(child.pid)) throw new Error(`POSIX process tree ${child.pid} remains alive after leader exit.`);
 }
+
 
 async function validate(options: ProcessStartOptions): Promise<void> {
   if (!options.godotPath || !options.projectPath) throw new Error("godotPath and projectPath are required.");
@@ -353,8 +498,12 @@ async function terminatePosixTree(child: RuntimeChild, timeoutMs: number): Promi
 async function terminateTree(child: RuntimeChild, timeoutMs: number): Promise<void> {
   if (process.platform !== "win32") { await terminatePosixTree(child, timeoutMs); return; }
   if (child.pid === undefined) throw new Error("Cannot terminate a child without a PID.");
+  await terminateWindowsProcessTree(child.pid, timeoutMs);
+}
+
+export async function terminateWindowsProcessTree(pid: number, timeoutMs: number): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const helper = nodeSpawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+    const helper = nodeSpawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
     let settled = false;
     const finish = (error?: Error) => {
       if (settled) return; settled = true; clearTimeout(timer); helper.off("error", onError); helper.off("exit", onExit);
@@ -369,3 +518,12 @@ async function terminateTree(child: RuntimeChild, timeoutMs: number): Promise<vo
 
 function toBytes(chunk: unknown): Uint8Array { return chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk)); }
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+function startupSecrets(options: ProcessStartOptions, environment: NodeJS.ProcessEnv): readonly string[] {
+  return [options.env?.GODOT_MCP_TOKEN, options.env?.GODOT_RUNTIME_TOKEN, environment.GODOT_MCP_TOKEN, environment.GODOT_RUNTIME_TOKEN, process.env.GODOT_MCP_TOKEN, process.env.GODOT_RUNTIME_TOKEN].filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+function redactedError(error: unknown, secretsOrRedact: readonly string[] | ((value: string) => string)): Error {
+  const message = typeof secretsOrRedact === "function" ? secretsOrRedact(errorMessage(error)) : secretsOrRedact.reduce((result, secret) => result.replaceAll(secret, "[redacted]"), errorMessage(error));
+  const result = new Error(message);
+  if (error instanceof Error) result.name = error.name;
+  return result;
+}
