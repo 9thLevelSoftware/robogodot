@@ -13,6 +13,7 @@ import { terminateWindowsProcessTree } from "../src/lsp/host.js";
 import { acquireWithCleanup, allocateLoopbackPort, createIsolatedGodotProject, runCleanupSteps, waitForPidExit, waitForProcessExit } from "./live-support.js";
 
 interface LaunchResult { sessionId: string; mode: "normal"; pid: number; startedAt: number; bridgeTransport?: "socket" | "file" }
+interface RuntimeSceneTree { sessionId: string; nodes: Array<{ path: string; name: string; type: string; depth: number }>; truncated: { nodes: boolean; depth: boolean } }
 interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ChildProcess; editorPort: number }
 
 const godotPath = process.env.GODOT_PATH;
@@ -24,7 +25,11 @@ const fixtureDescribe = godotPath ? describe : describe.skip;
 const repository = resolve("..");
 const fixtureProjectSource = join(repository, "server", "tests", "fixtures", "godot_project", "phase5_3d");
 const token = "consumer-live-token-0123456789abcdef";
-const EXPECTED_SCENE_TREE_FAILURE = "Runtime bridge returned an invalid response.";
+const EXPECTED_SCENE_TREE_FAILURE = {
+  code: "godot_error",
+  message: "Runtime bridge returned an invalid response.",
+  hint: "Launch a new runtime session with compatible bridge resources.",
+};
 let consumerProject: LiveProject | undefined;
 let fixtureProject: LiveProject | undefined;
 
@@ -110,7 +115,21 @@ async function assertCurrentSceneTreeFailure(client: Client, sessionId: string):
   const text = first && typeof first === "object" && "text" in first && typeof first.text === "string" ? first.text : undefined;
   expect(text).toEqual(expect.any(String));
   const payload = JSON.parse(text!);
-  expect(payload.message).toBe(EXPECTED_SCENE_TREE_FAILURE);
+  expect(payload).toEqual(EXPECTED_SCENE_TREE_FAILURE);
+}
+
+async function assertCurrentSceneTreeSuccess(client: Client, sessionId: string): Promise<void> {
+  const tree = await call<RuntimeSceneTree>(client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
+  expect(tree.sessionId).toBe(sessionId);
+  expect(tree.truncated).toEqual({ nodes: false, depth: false });
+  expect(tree.nodes).toEqual(expect.arrayContaining([
+    { path: ".", name: "RuntimeFixture3D", type: "Node3D", depth: 0 },
+    { path: "CharacterBody3D", name: "CharacterBody3D", type: "CharacterBody3D", depth: 1 },
+    { path: "CharacterBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+    { path: "StaticBody3D", name: "StaticBody3D", type: "StaticBody3D", depth: 1 },
+    { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+    { path: "SubViewport", name: "SubViewport", type: "SubViewport", depth: 1 },
+  ]));
 }
 
 consumerDescribe("consumer runtime scene-tree regression", () => {
@@ -177,7 +196,7 @@ fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
 
   afterAll(async () => { await cleanupLiveProject(fixtureProject); });
 
-  test("launches res://main.tscn and returns the exact current invalid scene-tree response", async () => {
+  test("launches res://main.tscn and returns the normal scene tree", async () => {
     const h = await createHarness(fixtureProject!, "runtime-phase5-3d-live");
     let sessionId: string | undefined;
     let pid: number | undefined;
@@ -188,7 +207,7 @@ fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
       pid = launch.pid;
       expect(launch.mode).toBe("normal");
       expect(pid).toBeGreaterThan(0);
-      await assertCurrentSceneTreeFailure(h.client, sessionId);
+      await assertCurrentSceneTreeSuccess(h.client, sessionId);
     } catch (error) {
       primary = error;
       throw error;
@@ -200,5 +219,4 @@ fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
       ]);
     }
   }, 45_000);
-  // Task 5 will turn this known-failure regression into a normal successful full-contract assertion.
 });
