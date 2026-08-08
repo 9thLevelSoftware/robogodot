@@ -13,14 +13,21 @@ export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(s
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
 export interface RuntimeOutput extends OutputPage { sessionId: string; running: boolean; exit?: ManagedProcess["exit"] }
 export interface RuntimeStopResult extends Omit<StopResult, "childId"> { sessionId: string }
-type Runner = Pick<ProcessRunner, "start" | "stop" | "stopCurrent">;
-export interface RuntimeSessionDependencies { runner: Runner; sessionId?: () => string; secret?: () => string; monitorMs?: number; screenshotOpen?: typeof open; screenshotLstat?: typeof lstat; projectPath?: string; dapFactory?: () => DapAttachment }
+type Runner = Pick<ProcessRunner, "start" | "stop">;
+export interface RuntimeSessionDependencies { runner: Runner; sessionId?: () => string; secret?: () => string; monitorMs?: number; connectTimeoutMs?: number; screenshotOpen?: typeof open; screenshotLstat?: typeof lstat; projectPath?: string; dapFactory?: () => DapAttachment }
 export interface DapAttachment extends RuntimeLifecycle { readonly status: DapClientStatus; attach(options: DapAttachOptions): Promise<unknown>; setBreakpoints(source: { path: string; name?: string; checksums?: readonly unknown[] }, breakpoints: readonly { line: number }[]): Promise<unknown>; continue(thread: DapReference): Promise<unknown>; step(kind: "over" | "into", thread: DapReference): Promise<unknown>; stack(thread?: DapReference, startFrame?: number): Promise<unknown>; inspect(frame: DapReference, variables?: DapReference, start?: number): Promise<unknown> }
 export interface RuntimeDebugAttach { host: string; port: number; timeoutMs: number; bridge?: { transport: "socket" | "file" }; initialBreakpoints?: readonly { path: string; lines: readonly number[] }[] }
 export interface RuntimePreparedLaunch extends RuntimeLifecycle { process: ProcessStartOptions; connect(): Promise<{ attachment: RuntimeBridgeAttachment; root: string; transport: "socket" | "file" }> }
+type RuntimePrepareCallback = (sessionId: string, token: string, registerCleanup: (owner: RuntimeLifecycle) => void) => Promise<RuntimePreparedLaunch>;
 
 interface OwnedSession {
-  id: string; secret: string; mode: RuntimeMode; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; processAttempted: boolean; bridge: RuntimeBridgeAttachment | undefined; prepared: RuntimeLifecycle | undefined; lateCleanupPending: boolean; operationPending: boolean; operationSettled: Promise<void>; resolveOperation: () => void; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined
+  id: string; secret: string; mode: RuntimeMode; integrated: boolean; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; processChildId: string | undefined; processAttempted: boolean; processStopConfirmed: boolean; processStopResult: StopResult | undefined; bridge: OwnedCleanup<RuntimeBridgeAttachment> | undefined; prepared: OwnedCleanup[]; closedPrepared: WeakSet<RuntimeLifecycle>; lateCleanupPending: boolean; lateCleanupPhase: "prepare" | "start" | "connect" | undefined; lateCleanupPromise: Promise<void> | undefined; lateCleanupError: unknown; operationPending: boolean; operationSettled: Promise<void>; resolveOperation: () => void; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined
+}
+
+interface OwnedCleanup<T extends RuntimeLifecycle = RuntimeLifecycle> {
+  readonly resource: T;
+  inFlight: Promise<void> | undefined;
+  closed: boolean;
 }
 
 export class RuntimeSessionCoordinator {
@@ -38,6 +45,7 @@ export class RuntimeSessionCoordinator {
   private readonly screenshotLstat: typeof lstat;
   private readonly dapFactory: () => DapAttachment;
   private readonly projectPath: string | undefined;
+  private readonly connectTimeoutMs: number;
   readonly runner: Runner;
 
   constructor(dependencies: RuntimeSessionDependencies) {
@@ -48,6 +56,7 @@ export class RuntimeSessionCoordinator {
     this.screenshotOpen = dependencies.screenshotOpen ?? open;
     this.screenshotLstat = dependencies.screenshotLstat ?? lstat;
     this.projectPath = dependencies.projectPath;
+    this.connectTimeoutMs = boundedTimeout(dependencies.connectTimeoutMs, 15_000);
     this.dapFactory = dependencies.dapFactory ?? (() => new DapClient(this.projectPath ? { projectRoot: this.projectPath } : {}));
   }
 
@@ -70,15 +79,15 @@ export class RuntimeSessionCoordinator {
     } catch (error) { try { await this.stop(owned.id); } catch (cleanupError) { throw new AggregateError([error, cleanupError], error instanceof Error ? error.message : "Debug launch failed."); } throw error; }
   }
 
-  integratedLaunch(mode: RuntimeMode, prepare: (sessionId: string, token: string) => Promise<RuntimePreparedLaunch>, debugAttach?: RuntimeDebugAttach): Promise<RuntimeSessionSnapshot> {
+  integratedLaunch(mode: RuntimeMode, prepare: RuntimePrepareCallback, debugAttach?: RuntimeDebugAttach): Promise<RuntimeSessionSnapshot> {
     if (this.closing) return Promise.reject(runtimeError("Runtime coordinator is closing.", "Wait for shutdown to finish."));
     if (this.owned || this.launchWork) return Promise.reject(runtimeError("A runtime session is already starting or active.", "Stop the current runtime session before launching another."));
     this.lastStopped = undefined;
-    const owned = this.createOwned(mode);
+    const owned = this.createOwned(mode, true);
     this.owned = owned;
     const rawWork = this.performIntegratedLaunch(owned, prepare, debugAttach);
     let work!: Promise<RuntimeSessionSnapshot>;
-    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
+    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
     this.launchWork = work;
     void work.catch(() => {});
     return work;
@@ -102,11 +111,11 @@ export class RuntimeSessionCoordinator {
     if (this.closing) return Promise.reject(runtimeError("Runtime coordinator is closing.", "Wait for shutdown to finish."));
     if (this.owned || this.launchWork) return Promise.reject(runtimeError("A runtime session is already starting or active.", "Stop the current runtime session before launching another."));
     this.lastStopped = undefined;
-    const owned = this.createOwned(mode);
+    const owned = this.createOwned(mode, false);
     this.owned = owned;
     const rawWork = this.performLaunch(owned, options, deadline);
     let work!: Promise<RuntimeSessionSnapshot>;
-    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
+    work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
     this.launchWork = work;
     void work.catch(() => {});
     return work;
@@ -132,8 +141,9 @@ export class RuntimeSessionCoordinator {
 
   attachBridge(sessionId: string, bridge: RuntimeBridgeAttachment, sessionRoot?: string): RuntimeSessionSnapshot {
     const owned = this.getOwned(sessionId, ["starting", "running", "debug_ready"]);
+    if (owned.integrated && owned.operationPending) throw runtimeError("A runtime bridge cannot be manually attached while an integrated launch is pending.", "Wait for the integrated runtime connection to finish before attaching a bridge.");
     if (owned.bridge) throw runtimeError("A runtime bridge is already attached to this session.", "Stop the active runtime session before attaching a different bridge.");
-    owned.bridge = bridge; owned.bridgeRoot = sessionRoot; return snapshot(owned);
+    owned.bridge = { resource: bridge, inFlight: undefined, closed: false }; owned.bridgeRoot = sessionRoot; return snapshot(owned);
   }
 
   async sceneTree(sessionId: string, maxDepth: number): Promise<unknown> {
@@ -197,23 +207,52 @@ export class RuntimeSessionCoordinator {
     try {
       if (this.launchWork) { try { await this.launchWork; } catch { /* launch owns failed-start cleanup */ } }
       if (this.owned) await this.stop(this.owned.id);
-      else await this.runner.stopCurrent();
     } finally { if (!this.owned) this.stopMonitor(); this.closing = false; }
   }
 
   private async performLaunch(owned: OwnedSession, options: ProcessStartOptions, deadline?: number): Promise<RuntimeSessionSnapshot> {
     try {
       owned.processAttempted = true;
-      const starting = Promise.resolve(this.runner.start({ ...options, env: { ...options.env, GODOT_RUNTIME_TOKEN: owned.secret } }));
+      const starting = Promise.resolve(this.runner.start({ ...options, onOwner: childId => { owned.processChildId = childId; }, env: { ...options.env, GODOT_RUNTIME_TOKEN: owned.secret } }));
       if (deadline === undefined) owned.process = await starting;
       else {
-        owned.lateCleanupPending = true;
-        owned.process = await beforeDeadline(starting, deadline, async process => {
-          owned.process = process;
-          try { await this.runner.stop(process.childId); owned.process = undefined; }
-          finally { owned.lateCleanupPending = false; if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.prepared && !owned.dap) this.clear(owned); }
-        });
-        owned.lateCleanupPending = false;
+        const late = deferredVoid();
+        owned.lateCleanupPromise = late.promise;
+        const finishLate = async (cleanupLate: () => Promise<void>) => {
+          try { await cleanupLate(); }
+          catch (error) { owned.lateCleanupError = redactRuntimeError(error, [owned.secret]); }
+          finally {
+            owned.lateCleanupPending = false;
+            owned.lateCleanupPhase = undefined;
+            late.resolve();
+            if (owned.lateCleanupPromise === late.promise) owned.lateCleanupPromise = undefined;
+            if (owned.operationPending) this.settleOperation(owned);
+            if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupError) this.clear(owned);
+          }
+        };
+        try {
+          owned.process = await beforeDeadline(starting, deadline,
+            process => finishLate(async () => {
+              owned.process = process;
+              await this.stopOwnedProcess(owned, process.childId);
+              await this.closePrepared(owned);
+            }),
+            () => finishLate(async () => {
+              if (owned.process) {
+                await this.stopOwnedProcess(owned, owned.process.childId);
+              } else if (owned.processChildId) {
+                await this.stopOwnedProcess(owned, owned.processChildId);
+              }
+              await this.closePrepared(owned);
+            }),
+            () => { owned.lateCleanupPending = true; owned.lateCleanupPhase = "start"; },
+          );
+          owned.lateCleanupPending = false;
+          owned.lateCleanupPromise = undefined;
+        } catch (error) {
+          if (!isDeadlineError(error)) { owned.lateCleanupPending = false; owned.lateCleanupPhase = undefined; owned.lateCleanupPromise = undefined; late.resolve(); }
+          throw error;
+        }
       }
       if (this.owned !== owned || owned.state === "stopping") throw new Error("Runtime launch was cancelled during shutdown.");
       owned.state = owned.mode === "debug" && owned.dap ? "debug_ready" : "running";
@@ -222,46 +261,118 @@ export class RuntimeSessionCoordinator {
     } catch (error) {
       const stopping = owned.state === "stopping";
       if (!stopping) owned.state = "failed";
-      const failures: unknown[] = [redactRuntimeError(error, [owned.secret])]; let processConfirmed = owned.process === undefined;
+      if (!stopping && owned.lateCleanupPending && isDeadlineError(error)) throw redactRuntimeError(error, [owned.secret]);
+      const failures: unknown[] = [redactRuntimeError(error, [owned.secret])]; let processConfirmed = owned.process === undefined && owned.processChildId === undefined;
       if (!stopping) {
-        try { if (owned.process) await this.runner.stop(owned.process.childId); else if (owned.prepared || owned.dap || owned.bridge) await this.runner.stopCurrent(); processConfirmed = true; }
+        try {
+          if (owned.process) await this.stopOwnedProcess(owned, owned.process.childId);
+          else if (owned.processChildId) await this.stopOwnedProcess(owned, owned.processChildId);
+          processConfirmed = true;
+        }
         catch (cleanupError) { failures.push(redactRuntimeError(cleanupError, [owned.secret])); processConfirmed = false; }
-        if (await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]))) owned.dap = undefined;
-        if (await cleanup(owned.bridge, failures, value => redactRuntimeError(value, [owned.secret]))) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
-        if (processConfirmed && await cleanup(owned.prepared, failures, value => redactRuntimeError(value, [owned.secret]))) owned.prepared = undefined;
-        if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) this.clear(owned);
+        const dapClosed = await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]));
+        if (dapClosed) owned.dap = undefined;
+        const bridgeClosed = await this.cleanupBridge(owned, failures);
+        if (processConfirmed && dapClosed && bridgeClosed && await this.cleanupPrepared(owned, failures)) { /* retained state is cleared by closePrepared */ }
+        if (processConfirmed && !owned.dap && !owned.bridge && owned.prepared.length === 0 && !owned.lateCleanupPending) this.clear(owned);
       }
       if (failures.length > 1) throw new AggregateError(failures, failures[0] instanceof Error ? failures[0].message : "Runtime launch failed.");
       throw failures[0];
     }
   }
 
-  private async performIntegratedLaunch(owned: OwnedSession, prepare: (sessionId: string, token: string) => Promise<RuntimePreparedLaunch>, debugAttach?: RuntimeDebugAttach): Promise<RuntimeSessionSnapshot> {
+  private async performIntegratedLaunch(owned: OwnedSession, prepare: RuntimePrepareCallback, debugAttach?: RuntimeDebugAttach): Promise<RuntimeSessionSnapshot> {
     const deadline = debugAttach ? Date.now() + Math.max(1, Math.min(60_000, debugAttach.timeoutMs)) : undefined;
     let prepared: RuntimePreparedLaunch | undefined;
     try {
-      const preparing = Promise.resolve(prepare(owned.id, owned.secret)); owned.lateCleanupPending = deadline !== undefined;
-      if (deadline !== undefined) void preparing.catch(() => { owned.lateCleanupPending = false; if (owned.state === "failed" && !owned.process && !owned.bridge && !owned.dap && !owned.prepared) this.clear(owned); });
-      prepared = deadline === undefined ? await preparing : await beforeDeadline(preparing, deadline, async value => {
-        owned.prepared = value; owned.lateCleanupPending = false; if (this.owned !== owned) this.owned = owned; owned.state = "failed";
-        try { await value.close(); owned.prepared = undefined; if (!owned.process?.running && !owned.bridge && !owned.dap) this.clear(owned); } catch { /* retained for exact-session retry */ }
-      });
-      owned.prepared = prepared;
+      const preparing = Promise.resolve(prepare(owned.id, owned.secret, owner => this.registerPrepared(owned, owner)));
+      if (deadline === undefined) prepared = await preparing;
+      else {
+        const late = deferredVoid();
+        owned.lateCleanupPromise = late.promise;
+        const finishLate = async (cleanupLate: () => Promise<void>) => {
+          try { await cleanupLate(); }
+          catch (error) { owned.lateCleanupError = redactRuntimeError(error, [owned.secret]); }
+          finally {
+            owned.lateCleanupPending = false;
+            owned.lateCleanupPhase = undefined;
+            late.resolve();
+            if (owned.lateCleanupPromise === late.promise) owned.lateCleanupPromise = undefined;
+            if (owned.operationPending) this.settleOperation(owned);
+            if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupError) this.clear(owned);
+          }
+        };
+        try {
+          prepared = await beforeDeadline(preparing, deadline,
+            value => finishLate(async () => {
+              this.registerPrepared(owned, value);
+              if (owned.state !== "stopping") owned.state = "failed";
+              await this.closePrepared(owned);
+            }),
+            () => finishLate(async () => {
+              if (owned.state !== "stopping") owned.state = "failed";
+              await this.closePrepared(owned);
+            }),
+            () => { owned.lateCleanupPending = true; owned.lateCleanupPhase = "prepare"; },
+          );
+          owned.lateCleanupPending = false;
+          owned.lateCleanupPromise = undefined;
+        } catch (error) {
+          if (!isDeadlineError(error)) { owned.lateCleanupPending = false; owned.lateCleanupPhase = undefined; owned.lateCleanupPromise = undefined; late.resolve(); }
+          throw error;
+        }
+      }
+      this.registerPrepared(owned, prepared);
       if (this.owned !== owned || owned.state === "stopping") throw new Error("Runtime launch was cancelled during preparation.");
-      owned.lateCleanupPending = false;
       if (this.owned !== owned) throw new Error("Runtime launch was cancelled before process start.");
       await this.performLaunch(owned, prepared.process, deadline);
       const connecting = Promise.resolve(prepared.connect());
-      const connected = deadline === undefined ? await connecting : await beforeDeadline(connecting, deadline, value => value.attachment.close());
+      let connected: Awaited<ReturnType<RuntimePreparedLaunch["connect"]>>;
+      const connectionDeadline = deadline ?? Date.now() + this.connectTimeoutMs;
+      {
+        const late = deferredVoid();
+        owned.lateCleanupPromise = late.promise;
+        const finishLate = async (cleanupLate: () => Promise<void>) => {
+          try { await cleanupLate(); }
+          catch (error) { owned.lateCleanupError = redactRuntimeError(error, [owned.secret]); }
+          finally {
+            owned.lateCleanupPending = false;
+            owned.lateCleanupPhase = undefined;
+            late.resolve();
+            if (owned.lateCleanupPromise === late.promise) owned.lateCleanupPromise = undefined;
+            if (owned.operationPending) this.settleOperation(owned);
+            if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupError) this.clear(owned);
+          }
+        };
+        try {
+          connected = await beforeDeadline(connecting,
+            connectionDeadline,
+            value => finishLate(async () => {
+              this.registerBridge(owned, value);
+              if (owned.state !== "stopping") owned.state = "failed";
+              await this.closeBridge(owned);
+            }),
+            () => finishLate(async () => {
+              if (owned.state !== "stopping") owned.state = "failed";
+            }),
+            () => { owned.lateCleanupPending = true; owned.lateCleanupPhase = "connect"; },
+          );
+          owned.lateCleanupPending = false;
+          owned.lateCleanupPromise = undefined;
+        } catch (error) {
+          if (!isDeadlineError(error)) { owned.lateCleanupPending = false; owned.lateCleanupPhase = undefined; owned.lateCleanupPromise = undefined; late.resolve(); }
+          throw error;
+        }
+      }
       if (this.owned !== owned || owned.state !== "running" || !owned.process?.running) {
-        owned.bridge = connected.attachment; owned.bridgeRoot = connected.root; owned.bridgeTransport = connected.transport;
+        this.registerBridge(owned, connected);
         throw new Error("Runtime launch ended before bridge connection completed.");
       }
-      owned.bridge = connected.attachment; owned.bridgeRoot = connected.root; owned.bridgeTransport = connected.transport;
+      this.registerBridge(owned, connected);
       if (debugAttach) {
         while (true) {
           const dap = this.dapFactory(); owned.dap = dap; const remaining = deadline! - Date.now();
-          if (remaining <= 0) throw new GodotMcpError("timeout", "Debug launch deadline expired before DAP attachment.", "Increase timeoutMs or verify Godot runtime and bridge startup.");
+          if (remaining <= 0) throw new GodotMcpError("timeout", "Debug launch deadline expired before DAP attachment.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup.");
           try {
             const initialBreakpoints = await this.prepareInitialBreakpoints(debugAttach.initialBreakpoints);
             await beforeDeadline(Promise.resolve(dap.attach({ host: debugAttach.host, port: debugAttach.port, runtimeSessionId: owned.id, process: { pid: owned.process!.pid, startedAt: owned.process!.startedAt }, bridge: { transport: connected.transport }, ...(initialBreakpoints ? { initialBreakpoints } : {}), timeoutMs: remaining })), deadline!, () => dap.close());
@@ -280,7 +391,7 @@ export class RuntimeSessionCoordinator {
       return snapshot(owned);
     } catch (error) {
       const safeError = redactRuntimeError(error, [owned.secret]);
-      if (owned.lateCleanupPending) { owned.state = "failed"; throw safeError; }
+      if (owned.lateCleanupPending && isDeadlineError(safeError)) { this.stopMonitor(); if (owned.state !== "stopping") owned.state = "failed"; throw safeError; }
       if (owned.state === "running" && owned.process?.running && owned.bridge && owned.dap?.status.state === "degraded") throw safeError;
       if (owned.state === "stopping") throw safeError;
       if (this.owned === owned && owned.state !== "failed") {
@@ -289,6 +400,15 @@ export class RuntimeSessionCoordinator {
       }
       throw safeError;
     }
+  }
+
+  private async stopOwnedProcess(owned: OwnedSession, childId: string): Promise<StopResult> {
+    const result = await this.runner.stop(childId);
+    owned.processStopConfirmed = true;
+    owned.processStopResult = result;
+    owned.process = undefined;
+    owned.processChildId = undefined;
+    return result;
   }
 
   private beginStop(owned: OwnedSession): Promise<RuntimeStopResult> {
@@ -301,17 +421,37 @@ export class RuntimeSessionCoordinator {
   private async performStop(owned: OwnedSession): Promise<RuntimeStopResult> {
     owned.state = "stopping";
     if (owned.operationPending) await owned.operationSettled;
-    let first: unknown; let result: StopResult | undefined;
+    const lateConnectPending = owned.lateCleanupPending && owned.lateCleanupPhase === "connect";
+    let first: unknown; let result: StopResult | undefined = owned.processStopResult; let terminalExit = owned.process?.exit ?? result?.exit;
     const attempt = async (action: (() => void | Promise<void>) | undefined) => { if (!action) return true; try { await action(); return true; } catch (error) { first ??= redactRuntimeError(error, owned.secret ? [owned.secret] : []); return false; } };
-    let processConfirmed = owned.process === undefined;
-    await attempt(async () => { try { if (owned.process) result = await this.runner.stop(owned.process.childId); else if (owned.processAttempted && owned.prepared) await this.runner.stopCurrent(); processConfirmed = true; } catch (error) { processConfirmed = false; throw error; } });
-    if (await attempt(owned.dap ? () => owned.dap!.close() : undefined)) owned.dap = undefined;
-    if (await attempt(owned.bridge ? () => owned.bridge!.close() : undefined)) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
-    if (processConfirmed && await attempt(owned.prepared ? () => owned.prepared!.close() : undefined)) owned.prepared = undefined;
-    if (owned.lateCleanupPending) first ??= runtimeError("Runtime preparation cleanup is still pending.", "Retry stop after the bounded preparation resolves.");
-    const terminalExit = result?.exit ?? owned.process?.exit;
+    if (!lateConnectPending && owned.lateCleanupPending && owned.lateCleanupPromise) await owned.lateCleanupPromise;
+    owned.lateCleanupError = undefined;
+    let processConfirmed = owned.processStopConfirmed || (owned.process === undefined && owned.processChildId === undefined);
+    await attempt(async () => {
+      try {
+        if (owned.processStopConfirmed) processConfirmed = true;
+        else if (owned.process) {
+          result = await this.stopOwnedProcess(owned, owned.process.childId);
+          terminalExit ??= result?.exit;
+          processConfirmed = true;
+        } else if (owned.processChildId) {
+          result = await this.stopOwnedProcess(owned, owned.processChildId);
+          terminalExit ??= result?.exit;
+          processConfirmed = true;
+        } else if (owned.processAttempted && owned.prepared.length > 0 && !owned.processStopConfirmed) {
+          processConfirmed = false;
+          throw new Error("Exact ProcessRunner child ownership is not available; runtime staging remains retained for retry.");
+        } else processConfirmed = true;
+      } catch (error) { processConfirmed = false; throw error; }
+    });
+    const dapClosed = await attempt(owned.dap ? () => owned.dap!.close() : undefined);
+    if (dapClosed) owned.dap = undefined;
+    const bridgeClosed = await attempt(owned.bridge ? () => this.closeBridge(owned) : undefined);
+    if (processConfirmed && !lateConnectPending && dapClosed && bridgeClosed && owned.prepared.length > 0) await attempt(() => this.closePrepared(owned));
+    if (lateConnectPending) first ??= pendingConnectionCleanupError();
+    terminalExit ??= result?.exit;
     const terminal: RuntimeStopResult = Object.freeze({ sessionId: owned.id, alreadyStopped: result?.alreadyStopped ?? true, graceful: result?.graceful ?? false, forced: result?.forced ?? false, ...(terminalExit ? { exit: terminalExit } : {}) });
-    if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) { owned.secret = ""; this.lastStopped = terminal; this.clear(owned); }
+    if (processConfirmed && !owned.dap && !owned.bridge && owned.prepared.length === 0 && !owned.lateCleanupPending && !owned.lateCleanupPromise && !lateConnectPending) { owned.secret = ""; this.lastStopped = terminal; this.clear(owned); }
     else { owned.state = "failed"; if (owned.process?.running) this.startMonitor(owned); }
     if (first) throw first;
     return terminal;
@@ -327,6 +467,87 @@ export class RuntimeSessionCoordinator {
 
   private stopMonitor(): void { if (this.monitor) clearInterval(this.monitor); this.monitor = undefined; }
 
+  private registerBridge(owned: OwnedSession, connected: Awaited<ReturnType<RuntimePreparedLaunch["connect"]>>): void {
+    if (owned.bridge) throw runtimeError("A runtime bridge is already attached to this session.", "Stop the active runtime session before attaching a different bridge.");
+    owned.bridge = { resource: connected.attachment, inFlight: undefined, closed: false };
+    owned.bridgeRoot = connected.root;
+    owned.bridgeTransport = connected.transport;
+  }
+
+  private closeBridge(owned: OwnedSession): Promise<void> {
+    const cleanup = owned.bridge;
+    if (!cleanup) return Promise.resolve();
+    if (cleanup.closed) {
+      owned.bridge = undefined;
+      owned.bridgeRoot = undefined;
+      owned.bridgeTransport = undefined;
+      return Promise.resolve();
+    }
+    if (!cleanup.inFlight) {
+      const inFlight = Promise.resolve().then(() => cleanup.resource.close()).then(() => {
+        cleanup.closed = true;
+        if (owned.bridge === cleanup) {
+          owned.bridge = undefined;
+          owned.bridgeRoot = undefined;
+          owned.bridgeTransport = undefined;
+        }
+      }, error => {
+        cleanup.inFlight = undefined;
+        throw error;
+      });
+      cleanup.inFlight = inFlight;
+    }
+    return cleanup.inFlight;
+  }
+
+  private async cleanupBridge(owned: OwnedSession, failures: unknown[]): Promise<boolean> {
+    if (!owned.bridge) return true;
+    try { await this.closeBridge(owned); return true; }
+    catch (error) { failures.push(redactRuntimeError(error, [owned.secret])); return false; }
+  }
+
+  private registerPrepared(owned: OwnedSession, resource: RuntimeLifecycle | undefined): void {
+    if (!resource || owned.closedPrepared.has(resource) || owned.prepared.some(cleanup => cleanup.resource === resource)) return;
+    owned.prepared.push({ resource, inFlight: undefined, closed: false });
+  }
+
+  private async closePrepared(owned: OwnedSession): Promise<void> {
+    let first: unknown;
+    for (const cleanup of [...owned.prepared]) {
+      if (!owned.prepared.includes(cleanup)) continue;
+      try { await this.closePreparedResource(owned, cleanup); }
+      catch (error) { first ??= error; }
+    }
+    if (first) throw first;
+  }
+
+  private closePreparedResource(owned: OwnedSession, cleanup: OwnedCleanup): Promise<void> {
+    if (cleanup.closed) {
+      const index = owned.prepared.indexOf(cleanup);
+      if (index >= 0) owned.prepared.splice(index, 1);
+      return Promise.resolve();
+    }
+    if (!cleanup.inFlight) {
+      const inFlight = Promise.resolve().then(() => cleanup.resource.close()).then(() => {
+        cleanup.closed = true;
+        owned.closedPrepared.add(cleanup.resource);
+        const index = owned.prepared.indexOf(cleanup);
+        if (index >= 0) owned.prepared.splice(index, 1);
+      }, error => {
+        cleanup.inFlight = undefined;
+        throw error;
+      });
+      cleanup.inFlight = inFlight;
+    }
+    return cleanup.inFlight;
+  }
+
+  private async cleanupPrepared(owned: OwnedSession, failures: unknown[]): Promise<boolean> {
+    if (owned.prepared.length === 0) return true;
+    try { await this.closePrepared(owned); return owned.prepared.length === 0; }
+    catch (error) { failures.push(redactRuntimeError(error, [owned.secret])); return false; }
+  }
+
   private getOwned(id: string, states: readonly RuntimeSessionState[]): OwnedSession {
     const owned = this.owned;
     if (!owned || owned.id !== id || !states.includes(owned.state)) throw invalidSession();
@@ -341,10 +562,10 @@ export class RuntimeSessionCoordinator {
     catch { throw new GodotMcpError("invalid_args", "Debug source path is outside the configured project or is not a canonical GDScript file.", "Pass an existing contained project-relative .gd path."); }
   }
 
-  private createOwned(mode: RuntimeMode): OwnedSession {
+  private createOwned(mode: RuntimeMode, integrated: boolean): OwnedSession {
     let resolveOperation!: () => void;
     const operationSettled = new Promise<void>(resolve => { resolveOperation = resolve; });
-    return { id: this.sessionId(), secret: this.secret(), mode, state: "starting", process: undefined, processAttempted: false, bridge: undefined, prepared: undefined, lateCleanupPending: false, operationPending: true, operationSettled, resolveOperation, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
+    return { id: this.sessionId(), secret: this.secret(), mode, integrated, state: "starting", process: undefined, processChildId: undefined, processAttempted: false, processStopConfirmed: false, processStopResult: undefined, bridge: undefined, prepared: [], closedPrepared: new WeakSet(), lateCleanupPending: false, lateCleanupPhase: undefined, lateCleanupPromise: undefined, lateCleanupError: undefined, operationPending: true, operationSettled, resolveOperation, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
   }
 
   private settleOperation(owned: OwnedSession): void {
@@ -356,12 +577,12 @@ export class RuntimeSessionCoordinator {
   private clear(owned: OwnedSession): void {
     if (owned.operationPending) return;
     this.stopMonitor();
-    owned.secret = ""; owned.bridge = undefined; owned.prepared = undefined; owned.lateCleanupPending = false; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; owned.dap = undefined; owned.process = undefined;
+    owned.secret = ""; owned.bridge = undefined; owned.prepared = []; owned.closedPrepared = new WeakSet(); owned.lateCleanupPending = false; owned.lateCleanupPromise = undefined; owned.lateCleanupError = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; owned.dap = undefined; owned.process = undefined; owned.processChildId = undefined; owned.processStopResult = undefined;
     if (this.owned === owned) this.owned = undefined;
   }
 
   private getBridge(id: string): OwnedSession { const owned = this.getOwned(id, ["running", "debug_ready"]); if (!owned.process?.running) throw invalidSession(); if (!owned.bridge) throw new GodotMcpError("not_connected", "The runtime bridge is unavailable.", "Launch a new runtime session and wait for bridge attachment."); return owned; }
-  private async bridgeRequest(id: string, method: string, params: unknown): Promise<unknown> { const owned = this.getBridge(id); try { const result = await owned.bridge!.request<unknown>(id, method, params, 5000); const error = optionalOwn(result, "error"); if (typeof error === "string") throw new GodotMcpError("godot_error", "The runtime bridge operation failed.", "Check the running scene and retry with valid runtime values."); return result; } catch (error) { if (error instanceof GodotMcpError) throw error; const message = error instanceof Error ? error.message : ""; if (/deadline|timeout/i.test(message)) throw new GodotMcpError("timeout", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); if (/closed|not connected|socket|transport|publication failed/i.test(message)) throw new GodotMcpError("not_connected", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); throw invalidBridge(); } }
+  private async bridgeRequest(id: string, method: string, params: unknown): Promise<unknown> { const owned = this.getBridge(id); try { const result = await owned.bridge!.resource.request<unknown>(id, method, params, 5000); const error = optionalOwn(result, "error"); if (typeof error === "string") throw new GodotMcpError("godot_error", "The runtime bridge operation failed.", "Check the running scene and retry with valid runtime values."); return result; } catch (error) { if (error instanceof GodotMcpError) throw error; const message = error instanceof Error ? error.message : ""; if (/deadline|timeout/i.test(message)) throw new GodotMcpError("timeout", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); if (/closed|not connected|socket|transport|publication failed/i.test(message)) throw new GodotMcpError("not_connected", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); throw invalidBridge(); } }
 }
 
 function snapshot(owned: OwnedSession): RuntimeSessionSnapshot {
@@ -393,12 +614,17 @@ function cloneJson(value: unknown, seen = new Set<object>(), depth = 0): unknown
 function invalidBridge() { return new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources."); }
 function screenshotError() { return new GodotMcpError("godot_error", "Runtime screenshot verification failed.", "Capture again in a healthy session and ensure the session artifact directory is unchanged."); }
 function deadlineError() { return new GodotMcpError("timeout", "Debug launch deadline expired before launch completed.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup."); }
-async function beforeDeadline<T>(work: Promise<T>, deadline: number, cleanupLate: (value: T) => void | Promise<void>): Promise<T> {
+function boundedTimeout(value: number | undefined, fallback: number): number { if (value === undefined || Number.isNaN(value)) return fallback; return Math.max(1, Math.min(60_000, value)); }
+function pendingConnectionCleanupError() { return new GodotMcpError("godot_error", "Runtime connection cleanup is still pending.", "Retry stop after the timed-out runtime connection settles."); }
+function isDeadlineError(error: unknown): boolean { return error instanceof GodotMcpError && error.code === "timeout"; }
+interface DeferredVoid { promise: Promise<void>; resolve: () => void }
+function deferredVoid(): DeferredVoid { let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; }); return { promise, resolve }; }
+async function beforeDeadline<T>(work: Promise<T>, deadline: number, cleanupLate: (value: T) => void | Promise<void>, cleanupLateReject?: (error: unknown) => void | Promise<void>, onTimeout?: () => void): Promise<T> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) { void work.then(value => cleanupLate(value), () => undefined).catch(() => undefined); throw deadlineError(); }
+  if (remaining <= 0) { onTimeout?.(); void work.then(value => cleanupLate(value), error => cleanupLateReject?.(error)).catch(() => undefined); throw deadlineError(); }
   let timeout: ReturnType<typeof setTimeout> | undefined; let timedOut = false;
-  const expiry = new Promise<never>((_, reject) => { timeout = setTimeout(() => { timedOut = true; reject(deadlineError()); }, remaining); });
+  const expiry = new Promise<never>((_, reject) => { timeout = setTimeout(() => { timedOut = true; onTimeout?.(); reject(deadlineError()); }, remaining); });
   try { return await Promise.race([work, expiry]); }
-  catch (error) { if (timedOut) void work.then(value => cleanupLate(value), () => undefined).catch(() => undefined); throw error; }
+  catch (error) { if (timedOut) void work.then(value => cleanupLate(value), lateError => cleanupLateReject?.(lateError)).catch(() => undefined); throw error; }
   finally { if (timeout) clearTimeout(timeout); }
 }

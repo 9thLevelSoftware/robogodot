@@ -16,7 +16,7 @@
     "package.json"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "node scripts/build-runtime-source-copy.mjs && tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest",
     "test:live": "vitest run tests/live-godot.test.ts",

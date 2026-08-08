@@ -22,6 +22,12 @@ export interface ProcessStartOptions {
   env?: NodeJS.ProcessEnv;
   /** When false, env is the complete child environment instead of an overlay on process.env. */
   inheritEnv?: boolean;
+  /** Internal command/argv overrides used only by the sandbox adapter. */
+  command?: string;
+  argv?: readonly string[];
+  cwd?: string;
+  /** Internal exact-child reservation callback used by lifecycle cleanup. */
+  onOwner?: (childId: string) => void;
 }
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null; at: number; error?: string }
 export interface ManagedProcess {
@@ -85,18 +91,19 @@ export class ProcessRunner {
       for (const owned of this.owned.values()) if (!owned.running && !owned.treeProven) await this.proveTree(owned, PROCESS_FORCE_STOP_MS);
       await this.deps.validate(options);
       if ([...this.owned.values()].some(owned => owned.running || !owned.treeProven)) throw new Error("A managed process is already running or awaiting process-tree cleanup.");
-      const argv = ["--path", options.projectPath, ...(options.scene ? [options.scene] : []), ...(options.args ?? [])];
+      const argv = options.argv ? [...options.argv] : ["--path", options.projectPath, ...(options.scene ? [options.scene] : []), ...(options.args ?? [])];
       const environment = options.inheritEnv === false ? { ...(options.env ?? {}) } : { ...process.env, ...options.env };
       let child: RuntimeChild;
       try {
-        child = this.deps.spawn(options.godotPath, argv, {
-          cwd: options.projectPath, env: environment, shell: false,
+        child = this.deps.spawn(options.command ?? options.godotPath, argv, {
+          cwd: options.cwd ?? options.projectPath, env: environment, shell: false,
           windowsHide: true, detached: this.deps.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (error) {
         throw redactedError(error, startupSecrets(options, environment));
       }
       const owned = this.install(child, this.deps.childId(), child.pid, this.deps.now(), [environment.GODOT_MCP_TOKEN, environment.GODOT_RUNTIME_TOKEN]);
+      options.onOwner?.(owned.childId);
       this.current = owned;
       this.owned.set(owned.childId, owned);
       if (child.stdout === null || child.stderr === null) {

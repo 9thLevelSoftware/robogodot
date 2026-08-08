@@ -30,7 +30,8 @@ describe("RuntimeSessionCoordinator", () => {
       connect: vi.fn().mockImplementation(() => stage === "connect" ? delayed : Promise.resolve({ attachment: { close: lateBridgeClose }, root: "root", transport: "socket" })),
       close: latePreparedClose,
     };
-    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any });
+    const sessionId = "deadline-" + stage;
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
     const launch = coordinator.integratedLaunch("debug", () => stage === "prepare" ? delayed : Promise.resolve(prepared), { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
     const failure = expect(launch).rejects.toMatchObject({ code: "timeout" });
     await vi.advanceTimersByTimeAsync(100); await failure;
@@ -40,8 +41,12 @@ describe("RuntimeSessionCoordinator", () => {
     await vi.runAllTimersAsync(); await Promise.resolve();
     if (stage === "prepare") expect(latePreparedClose).toHaveBeenCalledOnce();
     if (stage === "start") expect(runner.stop).toHaveBeenCalledWith("child");
-    if (stage === "connect") expect(lateBridgeClose).toHaveBeenCalledOnce();
-    expect(coordinator.state).toBe("idle");
+    if (stage === "connect") {
+      expect(lateBridgeClose).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("failed");
+      await coordinator.stop(sessionId);
+      expect(coordinator.state).toBe("idle");
+    } else expect(coordinator.state).toBe("idle");
     vi.useRealTimers();
   });
 
@@ -67,8 +72,173 @@ describe("RuntimeSessionCoordinator", () => {
       const launch = coordinator.integratedLaunch("debug", () => delayed, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
       const failure = expect(launch).rejects.toMatchObject({ code: "timeout" }); await vi.advanceTimersByTimeAsync(100); await failure;
       await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
-      rejectLate(new Error("prepare rejected late")); await Promise.resolve(); await Promise.resolve();
+      rejectLate(new Error("prepare rejected late")); await vi.runAllTimersAsync(); await Promise.resolve();
       expect(coordinator.state).toBe("idle"); const next = await coordinator.launch("normal", options); await coordinator.stop(next.id);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rejects a manual bridge race while integrated normal connection is pending without losing the service attachment", async () => {
+    let release!: (value: any) => void;
+    const connecting = new Promise<any>(resolve => { release = resolve; });
+    const managed = processView();
+    const serviceClose = vi.fn().mockResolvedValue(undefined);
+    const manualClose = vi.fn().mockResolvedValue(undefined);
+    const preparedClose = vi.fn().mockResolvedValue(undefined);
+    const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }) };
+    const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: preparedClose };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "h".repeat(32) });
+    const launch = coordinator.integratedLaunch("normal", async () => prepared);
+
+    await vi.waitFor(() => expect(prepared.connect).toHaveBeenCalledOnce());
+    expect(() => coordinator.attachBridge("h".repeat(32), { request: vi.fn(), close: manualClose })).toThrowError(expect.objectContaining({ code: "godot_error" }));
+    release({ attachment: { request: vi.fn(), close: serviceClose }, root: "root", transport: "socket" });
+
+    const session = await launch;
+    await coordinator.stop(session.id);
+    expect(serviceClose).toHaveBeenCalledOnce();
+    expect(preparedClose).toHaveBeenCalledOnce();
+    expect(manualClose).not.toHaveBeenCalled();
+  });
+
+  it.each(["normal", "debug"] as const)("bounds integrated %s connection, stops the exact process promptly, and retries retained cleanup after a late resolution", async mode => {
+    vi.useFakeTimers();
+    try {
+      let release!: (value: any) => void;
+      const connecting = new Promise<any>(resolve => { release = resolve; });
+      const bridgeClose = vi.fn().mockResolvedValue(undefined);
+      const preparedClose = vi.fn().mockResolvedValue(undefined);
+      const managed = processView();
+      const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }) };
+      const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: preparedClose };
+      const sessionId = "i".repeat(32);
+      const debugAttach = mode === "debug" ? { host: "127.0.0.1", port: 6006, timeoutMs: 25 } : undefined;
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId, ...(mode === "normal" ? { connectTimeoutMs: 25 } : {}) });
+      const launch = coordinator.integratedLaunch(mode, async () => prepared, debugAttach);
+
+      if (mode === "normal") await vi.waitFor(() => expect(prepared.connect).toHaveBeenCalledOnce());
+      else { for (let attempt = 0; attempt < 8 && prepared.connect.mock.calls.length === 0; attempt++) await Promise.resolve(); expect(prepared.connect).toHaveBeenCalledOnce(); }
+      await vi.advanceTimersByTimeAsync(25);
+      expect(coordinator.state).toBe("failed");
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+
+      const stopping = coordinator.stop(sessionId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runner.stop).toHaveBeenCalledWith("child");
+      const pending = Symbol("pending");
+      const stopOutcome = Promise.race([stopping.then(() => "resolved", error => error), new Promise(resolve => setTimeout(() => resolve(pending), 1))]);
+      await vi.advanceTimersByTimeAsync(1);
+      const stopError = await stopOutcome;
+      expect(stopError).not.toBe(pending);
+      expect(stopError).toMatchObject({ code: "godot_error" });
+      expect(coordinator.state).toBe("failed");
+      expect(preparedClose).not.toHaveBeenCalled();
+      expect(bridgeClose).not.toHaveBeenCalled();
+
+      release({ attachment: { request: vi.fn(), close: bridgeClose }, root: "root", transport: "socket" });
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+      await expect(coordinator.stop(sessionId)).resolves.toMatchObject({ sessionId });
+      expect(runner.stop).toHaveBeenCalledTimes(1);
+      expect(bridgeClose).toHaveBeenCalledOnce();
+      expect(preparedClose).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("idle");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("bounds normal integrated connection cleanup when the late connection rejects and permits a safe retry", async () => {
+    vi.useFakeTimers();
+    try {
+      let reject!: (error: Error) => void;
+      const connecting = new Promise<any>((_, no) => { reject = no; });
+      const preparedClose = vi.fn().mockResolvedValue(undefined);
+      const managed = processView();
+      const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }) };
+      const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: preparedClose };
+      const sessionId = "j".repeat(32);
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId, connectTimeoutMs: 25 });
+      const launch = coordinator.integratedLaunch("normal", async () => prepared);
+
+      await vi.waitFor(() => expect(prepared.connect).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(25);
+      expect(coordinator.state).toBe("failed");
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+
+      const stopping = coordinator.stop(sessionId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runner.stop).toHaveBeenCalledWith("child");
+      const pending = Symbol("pending");
+      const stopOutcome = Promise.race([stopping.then(() => "resolved", error => error), new Promise(resolve => setTimeout(() => resolve(pending), 1))]);
+      await vi.advanceTimersByTimeAsync(1);
+      const stopError = await stopOutcome;
+      expect(stopError).not.toBe(pending);
+      expect(stopError).toMatchObject({ code: "godot_error" });
+      expect(preparedClose).not.toHaveBeenCalled();
+
+      reject(new Error("late normal connect rejected"));
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+      await expect(coordinator.stop(sessionId)).resolves.toMatchObject({ sessionId });
+      expect(runner.stop).toHaveBeenCalledTimes(1);
+      expect(preparedClose).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("idle");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("owns a late bridge connection through failed cleanup and retries it before clearing", async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: (value: any) => void;
+      const connecting = new Promise<any>(resolve => { release = resolve; });
+      const bridgeClose = vi.fn().mockRejectedValueOnce(new Error("late bridge busy")).mockResolvedValueOnce(undefined);
+      const managed = processView();
+      const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
+      const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: vi.fn().mockResolvedValue(undefined) };
+      const bridge = { request: vi.fn(), close: bridgeClose };
+      const sessionId = "l".repeat(32);
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
+      const launch = coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+      expect(coordinator.state).toBe("failed");
+      await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
+
+      const stopping = coordinator.stop(sessionId);
+      expect(bridgeClose).not.toHaveBeenCalled();
+      await expect(stopping).rejects.toMatchObject({ code: "godot_error" });
+      release({ attachment: bridge, root: "root", transport: "socket" });
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+
+      await expect(coordinator.stop(sessionId)).resolves.toMatchObject({ sessionId });
+      expect(bridgeClose).toHaveBeenCalledTimes(2);
+      expect(prepared.close).toHaveBeenCalledOnce();
+      expect(runner.stop).toHaveBeenCalledWith("child");
+      expect(coordinator.state).toBe("idle");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("settles a late bridge rejection without an attachment and retains exact ownership until stop", async () => {
+    vi.useFakeTimers();
+    try {
+      let reject!: (error: Error) => void;
+      const connecting = new Promise<any>((_, no) => { reject = no; });
+      const managed = processView();
+      const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
+      const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: vi.fn().mockResolvedValue(undefined) };
+      const sessionId = "r".repeat(32);
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
+      const launch = coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+      expect(coordinator.state).toBe("failed");
+      const stopping = coordinator.stop(sessionId);
+      await expect(stopping).rejects.toMatchObject({ code: "godot_error" });
+      reject(new Error("late connect rejected"));
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+
+      await expect(coordinator.stop(sessionId)).resolves.toMatchObject({ sessionId });
+      expect(prepared.close).toHaveBeenCalledOnce();
+      expect(runner.stop).toHaveBeenCalledWith("child");
+      expect(coordinator.state).toBe("idle");
     } finally { vi.useRealTimers(); }
   });
 
@@ -132,6 +302,59 @@ describe("RuntimeSessionCoordinator", () => {
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, dapFactory: () => dap as any, projectPath: resolve("../tests/fixtures/godot_project") } as any);
     const result = await coordinator.debugLaunch(options, { host: "127.0.0.1", port: 6006, timeoutMs: 1000, initialBreakpoints: [{ path: "phase5/runtime_fixture.gd", lines: [14] }] });
     expect(dap.attach).toHaveBeenCalledWith(expect.objectContaining({ initialBreakpoints: [{ source: { path: resolve("../tests/fixtures/godot_project/phase5/runtime_fixture.gd"), name: "runtime_fixture.gd", checksums: [] }, breakpoints: [{ line: 14 }] }] })); await coordinator.stop(result.id);
+  });
+
+  it("keeps integrated initial DAP breakpoints on canonical original paths while using the editor root for DAP", async () => {
+    const originalRoot = await realpath(resolve("../tests/fixtures/godot_project"));
+    const stagedRoot = await realpath(await mkdtemp(join(tmpdir(), "robogodot-dap-staged-initial-")));
+    const originalPath = join(originalRoot, "phase5/runtime_fixture.gd");
+    const sourceMap = {
+      originalRoot,
+      stagedRoot,
+      toStaged: vi.fn((path: string) => path.replace(originalRoot, stagedRoot)),
+      toOriginal: vi.fn((path: string) => path.replace(stagedRoot, originalRoot)),
+    };
+    const dap = { status: { state: "ready", stoppedGeneration: 0 }, attach: vi.fn().mockResolvedValue({ state: "ready" }), setBreakpoints: vi.fn(), continue: vi.fn(), step: vi.fn(), stack: vi.fn(), inspect: vi.fn(), close: vi.fn() };
+    const dapFactory = vi.fn(() => dap as any);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const prepared = { process: options, stagedProjectPath: stagedRoot, sourceMap, connect: vi.fn().mockResolvedValue({ attachment: { close: vi.fn() }, root: "root", transport: "socket" }), close: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, dapFactory, projectPath: originalRoot } as any);
+    try {
+      const result = await coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 1000, initialBreakpoints: [{ path: "phase5/runtime_fixture.gd", lines: [14] }] });
+      expect(dapFactory).toHaveBeenCalledWith();
+      expect(dap.attach).toHaveBeenCalledWith(expect.objectContaining({ initialBreakpoints: [{ source: { path: originalPath, name: "runtime_fixture.gd", checksums: [] }, breakpoints: [{ line: 14 }] }] }));
+      expect(sourceMap.toStaged).not.toHaveBeenCalled();
+      await coordinator.stop(result.id);
+    } finally {
+      await rm(stagedRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps later integrated DAP breakpoints on canonical original paths after staged debug attach", async () => {
+    const originalRoot = await realpath(resolve("../tests/fixtures/godot_project"));
+    const stagedRoot = await realpath(await mkdtemp(join(tmpdir(), "robogodot-dap-staged-later-")));
+    const originalPath = join(originalRoot, "phase5/runtime_fixture.gd");
+    const sourceMap = {
+      originalRoot,
+      stagedRoot,
+      toStaged: vi.fn((path: string) => path.replace(originalRoot, stagedRoot)),
+      toOriginal: vi.fn((path: string) => path.replace(stagedRoot, originalRoot)),
+    };
+    const dap = { status: { state: "ready", stoppedGeneration: 0 }, attach: vi.fn().mockResolvedValue({ state: "ready" }), setBreakpoints: vi.fn().mockResolvedValue({ breakpoints: [{ line: 14, verified: true }] }), continue: vi.fn(), step: vi.fn(), stack: vi.fn(), inspect: vi.fn(), close: vi.fn() };
+    const dapFactory = vi.fn(() => dap as any);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const prepared = { process: options, stagedProjectPath: stagedRoot, sourceMap, connect: vi.fn().mockResolvedValue({ attachment: { close: vi.fn() }, root: "root", transport: "socket" }), close: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, dapFactory, projectPath: originalRoot } as any);
+    try {
+      const result = await coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 1000 });
+      await coordinator.debugSetBreakpoints(result.id, "phase5/runtime_fixture.gd", [14]);
+      expect(dapFactory).toHaveBeenCalledWith();
+      expect(dap.setBreakpoints).toHaveBeenCalledWith({ path: originalPath, name: "runtime_fixture.gd", checksums: [] }, [{ line: 14 }]);
+      expect(sourceMap.toStaged).not.toHaveBeenCalled();
+      await coordinator.stop(result.id);
+    } finally {
+      await rm(stagedRoot, { recursive: true, force: true });
+    }
   });
 
   it("bounds the attach stage of the direct debug launch and closes a late adapter", async () => {
@@ -333,13 +556,13 @@ describe("RuntimeSessionCoordinator", () => {
     await coordinator.stop(session.id); expect(order).toEqual(["process", "original"]); expect(replacement.close).not.toHaveBeenCalled();
   });
 
-  it("cleans a failed start through stopCurrent and close handles a launch in progress", async () => {
+  it("cleans a failed start without a global stopCurrent fallback and close handles a launch in progress", async () => {
     let reject!: (error: Error) => void; const starting = new Promise<any>((_, no) => { reject = no; });
     const runner = { start: vi.fn().mockReturnValue(starting), stop: vi.fn(), stopCurrent: vi.fn().mockResolvedValue(undefined) };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any }); const launched = coordinator.launch("normal", options);
     const closing = coordinator.close(); reject(new Error("spawn failed"));
     await expect(launched).rejects.toThrow("spawn failed"); await closing;
-    expect(runner.stopCurrent).toHaveBeenCalled(); expect(coordinator.state).toBe("idle");
+    expect(runner.stopCurrent).not.toHaveBeenCalled(); expect(coordinator.state).toBe("idle");
   });
 
   it("retains final output and exit metadata after natural exit until explicit stop", async () => {
@@ -372,11 +595,12 @@ describe("RuntimeSessionCoordinator", () => {
 
   it("cleans attached starting seams in order, aggregates cleanup errors, and retains unconfirmed ownership", async () => {
     let reject!: (error: Error) => void; const pending = new Promise<any>((_, no) => { reject = no; }); const order: string[] = [];
-    const runner = { start: vi.fn().mockReturnValue(pending), stop: vi.fn(), stopCurrent: vi.fn().mockImplementation(async () => { order.push("process"); throw new Error("owned"); }) };
+    const stop = vi.fn().mockImplementation(async (childId: string) => { expect(childId).toBe("child"); order.push("process"); throw new Error("owned"); });
+    const runner = { start: vi.fn().mockImplementation((launchOptions: any) => { launchOptions.onOwner?.("child"); return pending; }), stop, stopCurrent: vi.fn() };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "a".repeat(32) }); const launched = coordinator.launch("debug", options);
     coordinator.attachBridge("a".repeat(32), { close: async () => { order.push("bridge"); throw new Error("bridge"); } }); coordinator.attachDap("a".repeat(32), { close: async () => { order.push("dap"); throw new Error("dap"); } });
     reject(new Error("launch")); const error = await launched.catch(value => value); expect(error).toBeInstanceOf(AggregateError); expect(error.errors[0].message).toBe("launch"); expect(order).toEqual(["process", "dap", "bridge"]);
-    expect(coordinator.state).toBe("failed"); await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
+    expect(stop).toHaveBeenCalledWith("child"); expect(runner.stopCurrent).not.toHaveBeenCalled(); expect(coordinator.state).toBe("failed"); await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
   });
 
   it("retains every unconfirmed normal stop in failed state and retries the same exact child", async () => {
@@ -396,8 +620,41 @@ describe("RuntimeSessionCoordinator", () => {
     await coordinator.integratedLaunch("normal", async sessionId => { id = sessionId; return prepared as any; });
     await expect(coordinator.stop(id)).rejects.toThrow("bridge busy"); expect(coordinator.state).toBe("failed");
     await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
+    await expect(coordinator.stop(id)).rejects.toThrow("artifacts busy");
     await expect(coordinator.stop(id)).resolves.toMatchObject({ sessionId: id });
-    expect(bridgeClose).toHaveBeenCalledTimes(2); expect(artifactClose).toHaveBeenCalledTimes(2); expect(runner.stop).toHaveBeenCalledTimes(2);
+    expect(bridgeClose).toHaveBeenCalledTimes(2); expect(artifactClose).toHaveBeenCalledTimes(2); expect(runner.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry an exact process stop when bridge cleanup fails and gates prepared cleanup", async () => {
+    const bridgeClose = vi.fn().mockRejectedValueOnce(new Error("bridge busy")).mockResolvedValueOnce(undefined);
+    const preparedClose = vi.fn().mockResolvedValue(undefined);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false, exit: { code: 9, signal: null, at: 101 } }) };
+    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn(), close: bridgeClose }, root: "root", transport: "socket" }), close: preparedClose };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "m".repeat(32) });
+    const session = await coordinator.integratedLaunch("normal", async () => prepared);
+
+    await expect(coordinator.stop(session.id)).rejects.toThrow("bridge busy");
+    expect(runner.stop).toHaveBeenCalledTimes(1);
+    expect(bridgeClose).toHaveBeenCalledOnce();
+    expect(preparedClose).not.toHaveBeenCalled();
+    await expect(coordinator.stop(session.id)).resolves.toMatchObject({ sessionId: session.id, exit: { code: 9 } });
+    expect(runner.stop).toHaveBeenCalledTimes(1);
+    expect(bridgeClose).toHaveBeenCalledTimes(2);
+    expect(preparedClose).toHaveBeenCalledOnce();
+  });
+
+  it("retains a prepared owner that fails after the exact process stop without retrying the process", async () => {
+    const preparedClose = vi.fn().mockRejectedValueOnce(new Error("prepared busy")).mockResolvedValueOnce(undefined);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }) };
+    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn(), close: vi.fn() }, root: "root", transport: "socket" }), close: preparedClose };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "n".repeat(32) });
+    const session = await coordinator.integratedLaunch("normal", async () => prepared);
+
+    await expect(coordinator.stop(session.id)).rejects.toThrow("prepared busy");
+    expect(runner.stop).toHaveBeenCalledTimes(1);
+    await expect(coordinator.stop(session.id)).resolves.toMatchObject({ sessionId: session.id });
+    expect(runner.stop).toHaveBeenCalledTimes(1);
+    expect(preparedClose).toHaveBeenCalledTimes(2);
   });
 
   it("proves the process before closing the actual RuntimeBootstrap staging owner and retries the same stage", async () => {
@@ -527,5 +784,192 @@ describe("RuntimeSessionCoordinator", () => {
     Reflect.defineProperty(managed, "running", { value: false }); const ref = { runtimeSessionId: session.id, stoppedGeneration: 1, id: 1 };
     for (const make of [() => coordinator.debugSetBreakpoints(session.id, "phase5/runtime_fixture.gd", [14]), () => coordinator.debugContinue(session.id, ref), () => coordinator.debugStep(session.id, ref, "over"), () => coordinator.debugStack(session.id), () => coordinator.debugInspect(session.id, ref)]) await expect(make()).rejects.toMatchObject({ code: "invalid_args" });
     expect(dap.setBreakpoints).not.toHaveBeenCalled(); expect(dap.continue).not.toHaveBeenCalled(); expect(dap.step).not.toHaveBeenCalled(); expect(dap.stack).not.toHaveBeenCalled(); expect(dap.inspect).not.toHaveBeenCalled(); await coordinator.stop(session.id);
+  });
+
+  it("cleans prepared artifacts after a settled start rejection with no published child owner", async () => {
+    const close = vi.fn().mockResolvedValue(undefined);
+    const runner = { start: vi.fn().mockRejectedValueOnce(new Error("validation rejected")).mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const prepared = { process: options, connect: vi.fn(), close };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "b".repeat(32) });
+
+    await expect(coordinator.integratedLaunch("normal", async () => prepared)).rejects.toThrow("validation rejected");
+    expect(close).toHaveBeenCalledOnce();
+    expect(runner.stop).not.toHaveBeenCalled();
+    expect(runner.stopCurrent).not.toHaveBeenCalled();
+    expect(coordinator.state).toBe("idle");
+
+    const next = await coordinator.launch("normal", options);
+    await coordinator.stop(next.id);
+  });
+
+  it("clears late start rejection state after exact owner stop and prepared cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      let rejectStart!: (error: Error) => void;
+      const start = new Promise<any>((_, reject) => { rejectStart = reject; });
+      const close = vi.fn().mockResolvedValue(undefined);
+      const runner = {
+        start: vi.fn().mockImplementationOnce((launchOptions: any) => { launchOptions.onOwner?.("late-child"); return start; }).mockResolvedValue(processView()),
+        stop: vi.fn().mockResolvedValue({ childId: "late-child", alreadyStopped: false, graceful: false, forced: true }),
+        stopCurrent: vi.fn(),
+      };
+      const prepared = { process: options, connect: vi.fn(), close };
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "c".repeat(32) });
+      const launch = coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
+
+      await Promise.resolve(); await Promise.resolve();
+      const failure = expect(launch).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
+      rejectStart(new Error("late start rejection"));
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+
+      expect(runner.stop).toHaveBeenCalledWith("late-child");
+      expect(close).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("idle");
+      const next = await coordinator.launch("normal", options);
+      await coordinator.stop(next.id);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retains an early integrated cleanup owner when preparation rejects and retries failed cleanup", async () => {
+    const close = vi.fn().mockRejectedValueOnce(new Error("cleanup busy")).mockResolvedValueOnce(undefined);
+    const runner = { start: vi.fn(), stop: vi.fn(), stopCurrent: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "d".repeat(32) });
+
+    const launch = coordinator.integratedLaunch("normal", (async (_sessionId: string, _token: string, register: (owner: { close(): Promise<void> }) => void) => {
+      register({ close });
+      throw new Error("preparation failed after allocation");
+    }) as any);
+    await expect(launch).rejects.toThrow("preparation failed after allocation");
+    expect(close).toHaveBeenCalledOnce();
+    expect(coordinator.state).toBe("failed");
+    await expect(coordinator.stop("d".repeat(32))).resolves.toMatchObject({ sessionId: "d".repeat(32) });
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(coordinator.state).toBe("idle");
+  });
+
+  it("attempts environment cleanup after bootstrap cleanup fails and does not double-close an attached client", async () => {
+    const root = await mkdtemp(join(tmpdir(), "robogodot-independent-artifact-cleanup-"));
+    try {
+      const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
+      await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "e".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockRejectedValueOnce(new Error("bootstrap busy")).mockResolvedValueOnce(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn().mockResolvedValue(undefined) };
+      const managed = processView(); const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }), stopCurrent: vi.fn() };
+      const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
+      const session = await service.launch("normal", {});
+      const environmentRoot = resolve((runner.start.mock.calls[0]![0] as any).env.TMPDIR, "..");
+
+      await expect(service.stop(session.id)).rejects.toThrow("bootstrap busy");
+      await expect(lstat(environmentRoot)).rejects.toThrow();
+      expect(client.close).toHaveBeenCalledOnce();
+      await expect(service.stop(session.id)).resolves.toMatchObject({ sessionId: session.id });
+      expect(client.close).toHaveBeenCalledOnce();
+      expect(bootstrap.cleanup).toHaveBeenCalledTimes(2);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("retains runtime artifacts when the attached bridge close fails and cleans them after retry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "robogodot-attached-bridge-close-failure-"));
+    try {
+      const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
+      await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "k".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockResolvedValue(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn().mockRejectedValueOnce(new Error("attached bridge busy")).mockResolvedValueOnce(undefined) };
+      const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }), stopCurrent: vi.fn() };
+      const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
+      const session = await service.launch("normal", {});
+      const environmentRoot = resolve((runner.start.mock.calls[0]![0] as any).env.TMPDIR, "..");
+
+      await expect(service.stop(session.id)).rejects.toThrow("attached bridge busy");
+      await expect(lstat(environmentRoot)).resolves.toMatchObject({ isDirectory: expect.any(Function) });
+      expect(bootstrap.cleanup).not.toHaveBeenCalled();
+      await expect(service.stop(session.id)).resolves.toMatchObject({ sessionId: session.id });
+      await expect(lstat(environmentRoot)).rejects.toThrow();
+      expect(client.close).toHaveBeenCalledTimes(2);
+      expect(bootstrap.cleanup).toHaveBeenCalledOnce();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("closes the runtime client once when connection fails before a bridge attachment exists", async () => {
+    const root = await mkdtemp(join(tmpdir(), "robogodot-pre-connect-client-close-"));
+    try {
+      const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
+      await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "f".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockResolvedValue(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("connect failed")), request: vi.fn(), close: vi.fn().mockResolvedValue(undefined) };
+      const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
+      const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
+
+      await expect(service.launch("normal", {})).rejects.toThrow("connect failed");
+      expect(client.close).toHaveBeenCalledOnce();
+      expect(bootstrap.cleanup).toHaveBeenCalledOnce();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not invoke global stopCurrent when close has no exact owned session", async () => {
+    const runner = { start: vi.fn(), stop: vi.fn(), stopCurrent: vi.fn().mockResolvedValue(undefined) };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any });
+
+    await coordinator.close();
+
+    expect(runner.stopCurrent).not.toHaveBeenCalled();
+  });
+
+  it("waits for late preparation cleanup and closes a registered owner exactly once when stop races its resolution", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePreparation!: (value: any) => void;
+      const preparation = new Promise<any>(resolve => { resolvePreparation = resolve; });
+      const close = vi.fn().mockResolvedValue(undefined);
+      const prepared = { process: options, connect: vi.fn(), close };
+      const runner = { start: vi.fn(), stop: vi.fn(), stopCurrent: vi.fn() };
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "g".repeat(32) });
+      const launch = coordinator.integratedLaunch("debug", async (_sessionId, _token, register) => {
+        register(prepared);
+        return preparation;
+      }, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+      const stopping = coordinator.stop("g".repeat(32));
+      resolvePreparation(prepared);
+
+      await expect(stopping).resolves.toMatchObject({ sessionId: "g".repeat(32) });
+      expect(close).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("idle");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retains distinct early and returned prepared owners after a deadline and closes both once", async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: (value: any) => void;
+      const delayed = new Promise<any>(resolve => { release = resolve; });
+      const closeEarly = vi.fn().mockResolvedValue(undefined);
+      const closeReturned = vi.fn().mockResolvedValue(undefined);
+      const early = { close: closeEarly };
+      const returned = { process: options, connect: vi.fn(), close: closeReturned };
+      const runner = { start: vi.fn(), stop: vi.fn(), stopCurrent: vi.fn() };
+      const sessionId = "o".repeat(32);
+      const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
+      const launch = coordinator.integratedLaunch("debug", async (_id, _token, register) => {
+        register(early);
+        return delayed;
+      }, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(launch).rejects.toMatchObject({ code: "timeout" });
+      release(returned);
+      await vi.runAllTimersAsync(); await Promise.resolve(); await Promise.resolve();
+
+      expect(closeEarly).toHaveBeenCalledOnce();
+      expect(closeReturned).toHaveBeenCalledOnce();
+      expect(coordinator.state).toBe("idle");
+    } finally { vi.useRealTimers(); }
   });
 });

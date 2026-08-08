@@ -11,10 +11,12 @@ import type { LspToolClient } from "./tools/lsp.js";
 import { LspHost, type LspOwnership } from "./lsp/host.js";
 import { LspSession } from "./lsp/session.js";
 import { LspClient } from "./lsp/client.js";
-import { ProcessRunner } from "./runtime/process.js";
+import { ProcessRunner, type ProcessStartOptions } from "./runtime/process.js";
 import { RuntimeSessionCoordinator } from "./runtime/session.js";
 import { RuntimeBootstrap } from "./runtime/bootstrap.js";
 import { RuntimeBridgeClient } from "./runtime/bridge-client.js";
+import { SandboxedProcessRunner, assertSandboxPlatform, validateRuntimeArguments, type SandboxLaunchRequest } from "./runtime/sandbox.js";
+import { createRuntimeProjectStage, RuntimeProjectStageCreationError, type RuntimePartialStageCleanup, type RuntimeProjectStage } from "./runtime/staging.js";
 import type { RuntimeToolService } from "./tools/runtime.js";
 import type { DebugToolService } from "./tools/debug.js";
 import { GodotMcpError } from "./errors.js";
@@ -57,6 +59,7 @@ export interface RuntimeServiceOptions {
   runner?: Pick<ProcessRunner, "start" | "stop" | "stopCurrent">;
   bootstrap?: Pick<RuntimeBootstrap, "prepare" | "cleanup">;
   runtimeClientFactory?: () => Pick<RuntimeBridgeClient, "prepare" | "connect" | "request" | "close">;
+  platform?: NodeJS.Platform;
 }
 
 export async function runServer(dependencies: RunServerDependencies = {}): Promise<void> {
@@ -136,7 +139,10 @@ export async function createPhase6Services(config: ReturnType<typeof resolveConf
 }
 
 export function createRuntimeService(config: ReturnType<typeof resolveConfig>, editorBridge: CoreBridge, serviceOptions: RuntimeServiceOptions = {}): RuntimeLifecycle {
-  const coordinator = new RuntimeSessionCoordinator({ runner: serviceOptions.runner ?? new ProcessRunner(), ...(config.projectPath ? { projectPath: config.projectPath } : {}) });
+  const isolationPlatform = serviceOptions.platform ?? process.platform;
+  const productionSandbox = serviceOptions.runner === undefined;
+  const runner = serviceOptions.runner ?? new SandboxedProcessRunner({ platform: isolationPlatform });
+  const coordinator = new RuntimeSessionCoordinator({ runner, ...(config.projectPath ? { projectPath: config.projectPath } : {}) });
   const bootstrap = serviceOptions.bootstrap ?? new RuntimeBootstrap(editorBridge);
   const configured = () => {
     if (!config.godotPath || !config.projectPath) throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Set GODOT_PATH and GODOT_PROJECT_PATH before launching a managed runtime.");
@@ -144,33 +150,79 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
   };
   const launchIntegrated = (mode: "normal" | "debug", options: { scene?: string; args?: string[]; timeoutMs?: number; initialBreakpoints?: { path: string; lines: number[] }[] }) => {
     const paths = configured(); const scene = options.scene;
-    return coordinator.integratedLaunch(mode, async (sessionId, token) => {
+    if (productionSandbox) assertSandboxPlatform(isolationPlatform);
+    if (productionSandbox) validateRuntimeArguments(options.args ?? []);
+    return coordinator.integratedLaunch(mode, async (sessionId, token, registerCleanup) => {
       const runtimePort = serviceOptions.runtimePort ?? config.runtimePort;
       const debugPort = serviceOptions.remoteDebugPort ?? Number(process.env.GODOT_REMOTE_DEBUG_PORT ?? 6007);
-      const prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
       const client = serviceOptions.runtimeClientFactory?.() ?? new RuntimeBridgeClient();
+      let prepared: Awaited<ReturnType<RuntimeBootstrap["prepare"]>> | undefined;
       let runtimeEnvironment: RuntimeEnvironment | undefined;
+      let stage: RuntimeProjectStage | undefined;
+      let partialStageCleanup: RuntimePartialStageCleanup | undefined;
+      let environmentRoot: string | undefined;
+      let clientAttached = false;
+      let clientClosed = false;
+      let clientClosing: Promise<void> | undefined;
+      let bootstrapClosed = false;
+      let environmentClosed = false;
+      let stageClosed = false;
+      let artifactsClosed = false;
+      let artifactsClosing: Promise<void> | undefined;
+      const closeClient = async () => {
+        if (clientClosed) return;
+        if (clientClosing) return clientClosing;
+        const attempt = Promise.resolve().then(() => client.close()).then(() => { clientClosed = true; }, error => { clientClosing = undefined; throw error; });
+        clientClosing = attempt;
+        return attempt;
+      };
+      const closeArtifacts = async () => {
+        if (artifactsClosed) return;
+        if (artifactsClosing) return artifactsClosing;
+        const work = (async () => {
+          if (!clientAttached && !clientClosed) await closeClient();
+          const failures: unknown[] = [];
+          const attempt = async (action: (() => void | Promise<void>) | undefined) => { if (!action) return; try { await action(); } catch (error) { failures.push(error); } };
+          if (partialStageCleanup) await attempt(async () => { await partialStageCleanup!.close(); partialStageCleanup = undefined; });
+          if (prepared && !bootstrapClosed) await attempt(async () => { await bootstrap.cleanup(prepared!); bootstrapClosed = true; });
+          if (runtimeEnvironment && !environmentClosed) await attempt(async () => { await runtimeEnvironment!.cleanup(); environmentClosed = true; });
+          if (!runtimeEnvironment && stage && environmentRoot && !environmentClosed) await attempt(async () => { await stage!.removeChildDirectory(environmentRoot!); environmentClosed = true; });
+          if (stage && !stageClosed) await attempt(async () => { await stage!.close(); stageClosed = true; });
+          if (failures.length === 1) throw failures[0];
+          if (failures.length > 1) throw new AggregateError(failures, "Runtime artifact cleanup failed.");
+        })();
+        artifactsClosing = work;
+        try {
+          await work;
+          artifactsClosed = true;
+        } finally {
+          if (!artifactsClosed && artifactsClosing === work) artifactsClosing = undefined;
+        }
+      };
+      registerCleanup({ close: closeArtifacts });
+      prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
       try {
-        runtimeEnvironment = await createRuntimeEnvironment(prepared.userRoot, prepared.sessionRoot, prepared.configPath, runtimePort, serviceOptions.environment);
-        const runtimePrepared = Object.freeze({ ...prepared, userRoot: runtimeEnvironment.userRoot, sessionRoot: runtimeEnvironment.sessionRoot, configPath: runtimeEnvironment.configPath, args: Object.freeze(replaceRuntimeConfigPath(prepared.args, prepared.configPath, runtimeEnvironment.configPath)) });
-        await client.prepare(runtimePrepared);
-        let artifactsClosed = false;
-        const closeArtifacts = async () => { if (artifactsClosed) return; await bootstrap.cleanup(prepared); await runtimeEnvironment!.cleanup(); artifactsClosed = true; };
-        const processOptions = { ...paths, args: [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...runtimePrepared.args, ...(options.args ?? [])], env: runtimeEnvironment.environment, inheritEnv: false as const };
-        return {
-          process: processOptions,
-          close: closeArtifacts,
-          connect: async () => {
-            const transport = await client.connect(runtimePrepared);
-            return { attachment: { request: client.request.bind(client), close: client.close.bind(client) }, root: runtimePrepared.sessionRoot, transport };
-          },
-        };
+        stage = productionSandbox ? await createRuntimeProjectStage(paths.projectPath!, { platform: isolationPlatform }) : undefined;
       } catch (error) {
-        await runtimeEnvironment?.cleanup().catch(() => undefined);
-        await client.close().catch(() => undefined);
-        await bootstrap.cleanup(prepared);
+        if (error instanceof RuntimeProjectStageCreationError) partialStageCleanup = error.partialCleanup;
         throw error;
       }
+      const stageCapability = stage ? { ...stage, createChildDirectory: async (name: string) => { const child = await stage!.createChildDirectory(name); environmentRoot = child; return child; } } : undefined;
+      runtimeEnvironment = await createRuntimeEnvironment(prepared.userRoot, prepared.sessionRoot, prepared.configPath, runtimePort, serviceOptions.environment, stage?.projectRoot ?? paths.projectPath, isolationPlatform, stageCapability);
+      const runtimePrepared = Object.freeze({ ...prepared, userRoot: runtimeEnvironment.userRoot, sessionRoot: runtimeEnvironment.sessionRoot, configPath: runtimeEnvironment.configPath, args: Object.freeze(replaceRuntimeConfigPath(prepared.args, prepared.configPath, runtimeEnvironment.configPath)) });
+      await client.prepare(runtimePrepared);
+      const processArgs = [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...runtimePrepared.args, ...(options.args ?? [])];
+      const processOptions: ProcessStartOptions & { sandbox?: SandboxLaunchRequest } = {
+        godotPath: paths.godotPath,
+        projectPath: stage?.projectRoot ?? paths.projectPath,
+        ...(scene ? { scene } : {}),
+        args: processArgs,
+        env: runtimeEnvironment.environment,
+        inheritEnv: false,
+        ...(stage ? { sandbox: { stageRoot: stage.projectRoot, environmentRoot: runtimeEnvironment.environmentRoot, configPath: runtimeEnvironment.configPath, bridgePort: runtimePort, debugPort } } : {}),
+      };
+      const baseLaunch = { process: processOptions, close: closeArtifacts, connect: async () => { const transport = await client.connect(runtimePrepared); clientAttached = true; return { attachment: { request: client.request.bind(client), close: closeClient }, root: runtimePrepared.sessionRoot, transport }; } };
+      return stage ? { ...baseLaunch, stagedProjectPath: stage.projectRoot, sourceMap: stage.sourceMap } : baseLaunch;
     }, mode === "debug" ? { host: "127.0.0.1", port: config.dapPort, timeoutMs: options.timeoutMs ?? 15_000, ...(options.initialBreakpoints ? { initialBreakpoints: options.initialBreakpoints } : {}) } : undefined);
   };
   return {
@@ -189,13 +241,14 @@ const SAFE_RUNTIME_ENVIRONMENT_KEYS = [
 
 interface RuntimeEnvironment {
   environment: NodeJS.ProcessEnv;
+  environmentRoot: string;
   userRoot: string;
   sessionRoot: string;
   configPath: string;
   cleanup(): Promise<void>;
 }
 
-async function createRuntimeEnvironment(userRoot: string, sessionRoot: string, configPath: string, runtimePort: number, overrides: NodeJS.ProcessEnv | undefined): Promise<RuntimeEnvironment> {
+export async function createRuntimeEnvironment(userRoot: string, sessionRoot: string, configPath: string, runtimePort: number, overrides: NodeJS.ProcessEnv | undefined, projectRoot: string, platform: NodeJS.Platform = process.platform, capability?: RuntimeProjectStage): Promise<RuntimeEnvironment> {
   const sessionInput = path.resolve(sessionRoot);
   const canonicalSessionRoot = await realpath(sessionInput);
   const sessionStat = await lstat(sessionInput);
@@ -205,7 +258,7 @@ async function createRuntimeEnvironment(userRoot: string, sessionRoot: string, c
   const configStat = await lstat(resolvedConfigPath);
   const configRelative = path.relative(canonicalSessionRoot, canonicalConfigPath);
   if (!configStat.isFile() || configStat.isSymbolicLink() || configStat.nlink !== 1 || !configRelative || configRelative === ".." || configRelative.startsWith(`..${path.sep}`) || path.isAbsolute(configRelative)) throw new Error("Runtime config path is not an owned canonical session file.");
-  const environmentRoot = await mkdtemp(path.join(path.dirname(canonicalSessionRoot), `.runtime-env-${path.basename(canonicalSessionRoot)}-`));
+  const environmentRoot = capability ? await capability.createChildDirectory(`environment-${path.basename(canonicalSessionRoot)}`) : await mkdtemp(path.join(path.dirname(canonicalSessionRoot), `.runtime-env-${path.basename(canonicalSessionRoot)}-`));
   const directories = {
     home: path.join(environmentRoot, "home"),
     config: path.join(environmentRoot, "config"),
@@ -229,34 +282,141 @@ async function createRuntimeEnvironment(userRoot: string, sessionRoot: string, c
     environment.XDG_CACHE_HOME = directories.cache;
     environment.XDG_DATA_HOME = directories.data;
     environment.TMPDIR = directories.temp;
-    if (process.platform === "win32") {
+    if (platform === "win32") {
       environment.USERPROFILE = directories.home;
       environment.APPDATA = directories.config;
       environment.LOCALAPPDATA = directories.data;
       environment.TEMP = directories.temp;
       environment.TMP = directories.temp;
     }
-    const projectName = path.basename(path.resolve(userRoot));
-    const runtimeUserRoot = process.platform === "darwin"
+    const projectName = platform === "darwin" && capability !== undefined ? await readGodotApplicationName(projectRoot) : path.basename(path.resolve(userRoot));
+    const runtimeUserRoot = platform === "darwin"
       ? path.join(directories.home, "Library", "Application Support", "Godot", "app_userdata", projectName)
-      : process.platform === "win32"
+      : platform === "win32"
         ? path.join(directories.config, "Godot", "app_userdata", projectName)
         : path.join(directories.data, "godot", "app_userdata", projectName);
+    assertContainedChild(directories.home, runtimeUserRoot);
     const runtimeConfigPath = path.join(runtimeUserRoot, ".mcp", path.basename(canonicalSessionRoot), path.basename(canonicalConfigPath));
     await mkdir(path.dirname(runtimeConfigPath), { recursive: true, mode: 0o700 });
     const contents = await readFile(resolvedConfigPath);
     await writeFile(runtimeConfigPath, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
     environment.GODOT_RUNTIME_PORT = String(runtimePort);
     const cleanup = async () => {
-      const stat = await lstat(environmentRoot);
-      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== environmentIdentity.dev || stat.ino !== environmentIdentity.ino || await realpath(environmentRoot) !== canonicalEnvironmentRoot) throw new Error("Runtime environment ownership changed.");
-      await assertOwnedEnvironmentTree(environmentRoot);
-      await rm(environmentRoot, { recursive: true, force: true });
+      if (capability) await capability.removeChildDirectory(environmentRoot);
+      else {
+        const stat = await lstat(environmentRoot);
+        if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== environmentIdentity.dev || stat.ino !== environmentIdentity.ino || await realpath(environmentRoot) !== canonicalEnvironmentRoot) throw new Error("Runtime environment ownership changed.");
+        await assertOwnedEnvironmentTree(environmentRoot);
+        await rm(environmentRoot, { recursive: true, force: true });
+      }
     };
-    return { environment, userRoot: runtimeUserRoot, sessionRoot: path.dirname(runtimeConfigPath), configPath: runtimeConfigPath, cleanup };
+    return { environment, environmentRoot, userRoot: runtimeUserRoot, sessionRoot: path.dirname(runtimeConfigPath), configPath: runtimeConfigPath, cleanup };
   } catch (error) {
-    await rm(environmentRoot, { recursive: true, force: true }).catch(() => undefined);
+    if (!capability) {
+      try { await rm(environmentRoot, { recursive: true, force: true }); }
+      catch (cleanupError) { throw new AggregateError([error, cleanupError], "Runtime environment cleanup failed during preparation."); }
+    }
     throw error;
+  }
+}
+
+export class RuntimeProjectConfigError extends Error {
+  readonly code = "invalid_runtime_project_config" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "RuntimeProjectConfigError";
+  }
+}
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const GODOT_SECTION = /^\s*\[([^\]\r\n]+)\]\s*(?:#.*)?$/;
+const GODOT_CONFIG_NAME_KEY = /^\s*config\/name(?:\s|=|$)/;
+
+async function readGodotApplicationName(projectRoot: string): Promise<string> {
+  const rootPath = path.resolve(projectRoot);
+  let rootStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    rootStat = await lstat(rootPath);
+  } catch {
+    throw new RuntimeProjectConfigError("Runtime project root is unavailable.");
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new RuntimeProjectConfigError("Runtime project root must be a canonical directory.");
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(rootPath);
+  } catch {
+    throw new RuntimeProjectConfigError("Runtime project root could not be canonicalized.");
+  }
+  if (canonicalRoot !== rootPath) throw new RuntimeProjectConfigError("Runtime project root must be canonical.");
+
+  const projectConfigPath = path.join(rootPath, "project.godot");
+  let projectConfigStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    projectConfigStat = await lstat(projectConfigPath);
+  } catch {
+    throw new RuntimeProjectConfigError("Runtime project.godot is unavailable.");
+  }
+  let canonicalConfigPath: string;
+  try {
+    canonicalConfigPath = await realpath(projectConfigPath);
+  } catch {
+    throw new RuntimeProjectConfigError("Runtime project.godot could not be canonicalized.");
+  }
+  if (!projectConfigStat.isFile() || projectConfigStat.isSymbolicLink() || canonicalConfigPath !== projectConfigPath || path.relative(canonicalRoot, canonicalConfigPath) !== "project.godot") {
+    throw new RuntimeProjectConfigError("Runtime project.godot must be a canonical regular file immediately under the project root.");
+  }
+
+  let contents: string;
+  try {
+    contents = await readFile(projectConfigPath, "utf8");
+  } catch {
+    throw new RuntimeProjectConfigError("Runtime project.godot could not be read.");
+  }
+  let inApplication = false;
+  const names: string[] = [];
+  for (const line of contents.split(/\r?\n/)) {
+    const section = line.match(GODOT_SECTION);
+    if (section) {
+      inApplication = section[1] === "application";
+      continue;
+    }
+    if (!inApplication || !GODOT_CONFIG_NAME_KEY.test(line)) continue;
+    const keyOffset = line.indexOf("config/name");
+    const assignment = line.slice(keyOffset + "config/name".length).trimStart();
+    if (!assignment.startsWith("=")) throw new RuntimeProjectConfigError("Runtime project.godot has a malformed application config/name declaration.");
+    const value = assignment.slice(1).trim();
+    if (!value.startsWith("\"")) throw new RuntimeProjectConfigError("Runtime project.godot application config/name must be a quoted string.");
+    let closingQuote = -1;
+    let escaped = false;
+    for (let index = 1; index < value.length; index += 1) {
+      const character = value[index];
+      if (escaped) { escaped = false; continue; }
+      if (character === "\\") { escaped = true; continue; }
+      if (character === "\"") { closingQuote = index; break; }
+    }
+    if (closingQuote < 0 || escaped || value.slice(closingQuote + 1).trim().replace(/^#.*$/, "") !== "") throw new RuntimeProjectConfigError("Runtime project.godot has a malformed application config/name declaration.");
+    let name: unknown;
+    try {
+      name = JSON.parse(value.slice(0, closingQuote + 1));
+    } catch {
+      throw new RuntimeProjectConfigError("Runtime project.godot has an invalid quoted application config/name declaration.");
+    }
+    if (typeof name !== "string") throw new RuntimeProjectConfigError("Runtime project.godot application config/name must be a quoted string.");
+    names.push(name);
+  }
+  if (names.length !== 1) throw new RuntimeProjectConfigError(names.length === 0 ? "Runtime project.godot must declare one application config/name." : "Runtime project.godot has ambiguous multiple application config/name declarations.");
+  const name = names[0]!;
+  if (name.trim().length === 0) throw new RuntimeProjectConfigError("Runtime project.godot application config/name must not be empty.");
+  if (CONTROL_CHARACTERS.test(name)) throw new RuntimeProjectConfigError("Runtime project.godot application config/name contains control characters.");
+  if (name.includes("/") || name.includes("\\") || name === "." || name === "..") throw new RuntimeProjectConfigError("Runtime project.godot application config/name must not contain path separators.");
+  return name;
+}
+
+function assertContainedChild(parent: string, child: string): void {
+  const childRelative = path.relative(parent, child);
+  if (!childRelative || childRelative === ".." || childRelative.startsWith(`..${path.sep}`) || path.isAbsolute(childRelative)) {
+    throw new RuntimeProjectConfigError("Runtime Godot user-data path escaped the isolated HOME.");
   }
 }
 
