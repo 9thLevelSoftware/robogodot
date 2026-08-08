@@ -9,6 +9,7 @@ function child(pid = 1234) {
   return value;
 }
 
+function childWithoutPipes(pid = 1234) { const value = child(pid); Reflect.set(value, "stdout", null); Reflect.set(value, "stderr", null); return value; }
 function childWithoutPid() { const value = child(); Reflect.deleteProperty(value, "pid"); return value; }
 function fixture(overrides: Record<string, unknown> = {}) {
   const owned = child(); const spawn = vi.fn().mockReturnValue(owned); const terminateTree = vi.fn().mockResolvedValue(undefined);
@@ -21,10 +22,40 @@ describe("ProcessRunner", () => {
   it("spawns shell-free with exact argv and hides credentials", async () => {
     const { managed, spawn } = await started();
     expect(spawn).toHaveBeenCalledWith("C:\\Godot\\godot.exe", ["--path", "C:\\game", "res://phase5/main.tscn"], {
-      cwd: "C:\\game", env: expect.any(Object), shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      cwd: "C:\\game", env: expect.any(Object), shell: false, windowsHide: true, detached: true, stdio: ["ignore", "pipe", "pipe"],
     });
     expect(managed).toMatchObject({ pid: 1234, startedAt: 100, running: true });
     expect(managed).not.toHaveProperty("child"); expect(managed).not.toHaveProperty("token");
+  });
+
+  it("uses an explicitly replaced environment without ambient parent variables", async () => {
+    const value = fixture();
+    const env = { PATH: "/isolated/bin", HOME: "/isolated/home", GODOT_MCP_TOKEN: "mcp-token-012345678901234567890123456789", GODOT_RUNTIME_PORT: "45678" };
+    const pending = value.runner.start({ godotPath: "godot", projectPath: "game", env, inheritEnv: false } as any);
+    await vi.waitFor(() => expect(value.spawn).toHaveBeenCalled()); value.owned.emit("spawn"); await pending;
+    expect(value.spawn.mock.calls[0]![2].env).toEqual(env);
+  });
+
+  it("redacts editor and runtime tokens from managed output", async () => {
+    const value = fixture();
+    const editorToken = "editor-token-012345678901234567890123";
+    const runtimeToken = "runtime-token-012345678901234567890123";
+    const pending = value.runner.start({ godotPath: "godot", projectPath: "game", env: { GODOT_MCP_TOKEN: editorToken, GODOT_RUNTIME_TOKEN: runtimeToken } });
+    await vi.waitFor(() => expect(value.spawn).toHaveBeenCalled()); value.owned.emit("spawn"); const managed = await pending;
+    value.owned.stdout.emit("data", Buffer.from(`${editorToken} ${runtimeToken}\n`)); value.owned.exitCode = 0; value.owned.emit("exit", 0, null); value.owned.stdout.emit("close"); value.owned.stderr.emit("close");
+    const output = managed.output(0, 10); expect(output.records[0]?.text).toBe("[redacted] [redacted]"); expect(JSON.stringify(output)).not.toContain(editorToken); expect(JSON.stringify(output)).not.toContain(runtimeToken);
+  });
+
+  it("registers cleanup ownership before rejecting a child with missing diagnostic pipes", async () => {
+    const owned = childWithoutPipes(4321);
+    const terminateTree = vi.fn().mockImplementation(async (exact: any) => { exact.exitCode = 137; exact.emit("exit", null, "SIGKILL"); });
+    const spawn = vi.fn().mockReturnValue(owned);
+    const runner = new ProcessRunner({ spawn, terminateTree, validate: vi.fn().mockResolvedValue(undefined) } as any);
+    const pending = runner.start({ godotPath: "godot", projectPath: "game" });
+    const rejection = expect(pending).rejects.toThrow(/diagnostic pipes/i);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalled()); owned.emit("spawn");
+    await rejection;
+    expect(terminateTree).toHaveBeenCalledWith(owned, expect.any(Number));
   });
 
   it("validates before spawning and rejects simultaneous starts", async () => {

@@ -162,6 +162,16 @@ describe("RuntimeSessionCoordinator", () => {
     await expect(coordinator.debugSetBreakpoints(result.id, "phase5/runtime_fixture.gd", [2])).rejects.toMatchObject({ code: "godot_error" });
     await coordinator.stop(result.id);
   });
+  it("carries an explicit resolved runtime port and replacement environment through the integrated process launch", async () => {
+    const localEnvironment = { HOME: "/isolated/home", GODOT_MCP_TOKEN: "mcp-token-012345678901234567890123456789", GODOT_MCP_PORT: "45670", GODOT_RUNTIME_PORT: "45671" };
+    const managed = processView(); const prepared = { process: { ...options, env: localEnvironment, inheritEnv: false }, connect: vi.fn().mockResolvedValue({ attachment: { close: vi.fn() }, root: "root", transport: "socket" }), close: vi.fn() };
+    const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any });
+    const session = await coordinator.integratedLaunch("normal", async () => prepared as any);
+    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ env: expect.objectContaining(localEnvironment), inheritEnv: false }));
+    await coordinator.stop(session.id);
+  });
+
   it("owns one opaque immutable session and rejects concurrent and stale calls", async () => {
     let resolve!: (value: any) => void; const pending = new Promise<any>((yes) => { resolve = yes; });
     const runner = { start: vi.fn().mockReturnValue(pending), stop: vi.fn(), stopCurrent: vi.fn() };

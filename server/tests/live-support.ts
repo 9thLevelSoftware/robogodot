@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 import type { EventEmitter } from "node:events";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -38,6 +38,10 @@ export async function acquireWithCleanup<T>(setup: (owner: CleanupOwner) => Prom
 
 const ISOLATED_PROJECT_PREFIX = "robogodot-phase4-";
 
+interface DirectoryIdentity { canonical: string; dev: number; ino: number }
+interface IsolationCapability { project: DirectoryIdentity; staging: DirectoryIdentity }
+const isolationCapabilities = new Map<string, IsolationCapability>();
+
 async function canonicalStagingRoot(): Promise<string> {
   const stagingRoot = await realpath(tmpdir());
   assertDirectory(stagingRoot, await lstat(stagingRoot), "Temporary staging root");
@@ -61,9 +65,20 @@ export async function createIsolatedGodotProject(sourceRoot: string): Promise<st
   assertDirectory(sourceRoot, sourceEntry, "Source project root");
   await assertNoSourceSymlinks(sourceRoot, sourceRoot);
   const stagingRoot = await canonicalStagingRoot();
-  const created = await mkdtemp(join(stagingRoot, ISOLATED_PROJECT_PREFIX));
+  const stagingPath = await realpath(await mkdtemp(join(stagingRoot, `${ISOLATED_PROJECT_PREFIX}staging-`)));
+  assertDirectory(stagingPath, await lstat(stagingPath), "Private isolated staging parent");
+  let destination: string | undefined;
   try {
-    const destination = await realpath(created);
+    const projectPath = join(stagingPath, "project");
+    await mkdir(projectPath, { mode: 0o700 });
+    destination = await realpath(projectPath);
+    const stagingStat = await lstat(stagingPath); const projectStat = await lstat(destination);
+    assertDirectory(destination, projectStat, "Isolated project root");
+    const capability: IsolationCapability = {
+      staging: { canonical: stagingPath, dev: stagingStat.dev, ino: stagingStat.ino },
+      project: { canonical: destination, dev: projectStat.dev, ino: projectStat.ino },
+    };
+    isolationCapabilities.set(destination, capability);
     await cp(sourceRoot, destination, {
       recursive: true,
       filter: async (candidate) => {
@@ -75,7 +90,8 @@ export async function createIsolatedGodotProject(sourceRoot: string): Promise<st
     await assertNoSourceSymlinks(destination, destination);
     return destination;
   } catch (error) {
-    await rm(created, { recursive: true, force: true }); throw error;
+    if (destination) isolationCapabilities.delete(destination);
+    await rm(stagingPath, { recursive: true, force: true }); throw error;
   }
 }
 
@@ -92,6 +108,25 @@ async function lstatIfPresent(path: string): Promise<Awaited<ReturnType<typeof l
   }
 }
 
+async function assertNoSymlinksRecursively(root: string, label: string): Promise<void> {
+  const entry = await lstat(root);
+  if (entry.isSymbolicLink()) throw new Error(`${label} contains unsafe symlink at ${root}.`);
+  if (!entry.isDirectory()) return;
+  for (const name of await readdir(root)) await assertNoSymlinksRecursively(join(root, name), label);
+}
+
+async function assertAddonCopyBoundary(source: string, destination: string, label: string): Promise<void> {
+  const sourceEntry = await lstat(source);
+  if (sourceEntry.isSymbolicLink()) throw new Error(`${label} source contains unsafe symlink at ${source}.`);
+  const destinationEntry = await lstatIfPresent(destination);
+  if (!sourceEntry.isDirectory()) {
+    if (destinationEntry?.isDirectory()) throw new Error(`${label} destination must not replace a directory with a file at ${destination}.`);
+    return;
+  }
+  if (destinationEntry && !destinationEntry.isDirectory()) throw new Error(`${label} destination must be a directory at ${destination}.`);
+  for (const name of await readdir(source)) await assertAddonCopyBoundary(join(source, name), join(destination, name), label);
+}
+
 function assertDirectory(path: string, entry: Awaited<ReturnType<typeof lstat>>, label: string): void {
   if (entry.isSymbolicLink()) throw new Error(`${label} must not be a symlink.`);
   if (!entry.isDirectory()) throw new Error(`${label} must be a directory.`);
@@ -106,6 +141,7 @@ export async function installAddonIntoIsolatedProject(sourceAddon: string, isola
 
   const sourceEntry = await lstat(sourceAddon);
   assertDirectory(sourceAddon, sourceEntry, "Addon source");
+  await assertNoSymlinksRecursively(sourceAddon, "Addon source");
   const sourcePath = await realpath(sourceAddon);
   assertDirectory(sourcePath, await lstat(sourcePath), "Resolved addon source");
 
@@ -128,32 +164,50 @@ export async function installAddonIntoIsolatedProject(sourceAddon: string, isola
   const existingAddon = await lstatIfPresent(addonPath);
   if (existingAddon) {
     assertDirectory(addonPath, existingAddon, "Addon destination");
+    await assertNoSymlinksRecursively(addonPath, "Addon destination");
     const resolvedAddonPath = await realpath(addonPath);
     if (!isContainedPath(projectPath, resolvedAddonPath)) throw new Error("Resolved addon destination must remain beneath the isolated project root.");
     assertDirectory(resolvedAddonPath, await lstat(resolvedAddonPath), "Resolved addon destination");
   }
 
+  await assertAddonCopyBoundary(sourcePath, addonPath, "Addon");
   await cp(sourcePath, addonPath, { recursive: true });
   const installedAddon = await lstat(addonPath);
   assertDirectory(addonPath, installedAddon, "Installed addon destination");
   const resolvedInstalledAddon = await realpath(addonPath);
   if (!isContainedPath(projectPath, resolvedInstalledAddon)) throw new Error("Resolved installed addon destination must remain beneath the isolated project root.");
   assertDirectory(resolvedInstalledAddon, await lstat(resolvedInstalledAddon), "Resolved installed addon destination");
+  await assertNoSymlinksRecursively(resolvedInstalledAddon, "Installed addon destination");
   return { projectPath, addonPath: resolvedInstalledAddon };
+}
+
+async function verifyCapabilityBoundProject(isolatedProjectPath: string): Promise<{ projectPath: string; capability: IsolationCapability }> {
+  const entry = await lstat(isolatedProjectPath);
+  assertDirectory(isolatedProjectPath, entry, "Isolated project root");
+  const capability = isolationCapabilities.get(isolatedProjectPath);
+  if (!capability) throw new Error("Isolated project root lacks a capability-bound staging record; raw staging paths are not removable.");
+  const projectPath = await realpath(isolatedProjectPath);
+  const projectStat = await lstat(projectPath);
+  assertDirectory(projectPath, projectStat, "Resolved isolated project root");
+  if (projectPath !== capability.project.canonical || projectStat.dev !== capability.project.dev || projectStat.ino !== capability.project.ino) throw new Error("Isolated project root identity changed; cleanup denied.");
+  const stagingStat = await lstat(capability.staging.canonical);
+  assertDirectory(capability.staging.canonical, stagingStat, "Private isolated staging parent");
+  if (await realpath(capability.staging.canonical) !== capability.staging.canonical || stagingStat.dev !== capability.staging.dev || stagingStat.ino !== capability.staging.ino || relative(capability.staging.canonical, capability.project.canonical) !== "project") throw new Error("Isolated staging identity or containment changed; cleanup denied.");
+  return { projectPath, capability };
 }
 
 export async function removeVerifiedIsolatedProject(isolatedProjectPath: string): Promise<void> {
   const entry = await lstatIfPresent(isolatedProjectPath);
-  if (!entry) return;
-  assertDirectory(isolatedProjectPath, entry, "Isolated project root");
-  const stagingRoot = await canonicalStagingRoot();
-  const projectPath = await realpath(isolatedProjectPath);
-  assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
-  const child = relative(stagingRoot, projectPath);
-  if (child === "" || child.includes(sep) || !basename(projectPath).startsWith(ISOLATED_PROJECT_PREFIX)) {
-    throw new Error("Isolated project root must be a direct robogodot-phase4- child of the trusted temporary staging root.");
+  const capability = isolationCapabilities.get(isolatedProjectPath);
+  if (!entry) {
+    if (!capability) throw new Error("Isolated project root lacks a capability-bound staging record; raw staging paths are not removable.");
+    throw new Error("Isolated project root is missing; cleanup identity cannot be verified.");
   }
-  await rm(projectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  const verified = await verifyCapabilityBoundProject(isolatedProjectPath);
+  await rm(verified.projectPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
+  try {
+    if ((await readdir(verified.capability.staging.canonical)).length === 0) await rmdir(verified.capability.staging.canonical);
+  } finally { isolationCapabilities.delete(isolatedProjectPath); }
 }
 
 async function ensurePrivateDirectory(projectPath: string, name: string): Promise<string> {
@@ -174,12 +228,9 @@ export async function createMinimalGodotEnvironment(
   port: number,
   sourceEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-  options: { home?: string } = {},
+  options: { home?: string; runtimePort?: number } = {},
 ): Promise<NodeJS.ProcessEnv> {
-  const entry = await lstat(isolatedProjectPath);
-  assertDirectory(isolatedProjectPath, entry, "Isolated project root");
-  const projectPath = await realpath(isolatedProjectPath);
-  assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
+  const { projectPath } = await verifyCapabilityBoundProject(isolatedProjectPath);
   const home = await ensurePrivateDirectory(projectPath, ".godot-test-home");
   const config = await ensurePrivateDirectory(projectPath, ".godot-test-config");
   const cache = await ensurePrivateDirectory(projectPath, ".godot-test-cache");
@@ -190,7 +241,7 @@ export async function createMinimalGodotEnvironment(
   const environment: NodeJS.ProcessEnv = {};
   for (const name of names) if (sourceEnv[name] !== undefined) environment[name] = sourceEnv[name];
   environment.PATH ??= platform === "win32" ? "" : "/usr/bin:/bin";
-  const userHome = options.home ?? home;
+  const userHome = home;
   environment.HOME = userHome;
   environment.XDG_CONFIG_HOME = config;
   environment.XDG_CACHE_HOME = cache;
@@ -204,6 +255,10 @@ export async function createMinimalGodotEnvironment(
   }
   environment.GODOT_MCP_TOKEN = token;
   environment.GODOT_MCP_PORT = String(port);
+  if (options.runtimePort !== undefined) {
+    if (!Number.isInteger(options.runtimePort) || options.runtimePort < 1 || options.runtimePort > 65_535) throw new Error("Invalid isolated runtime port.");
+    environment.GODOT_RUNTIME_PORT = String(options.runtimePort);
+  }
   return environment;
 }
 
@@ -249,9 +304,11 @@ export function waitForPidExit(pid: number, timeoutMs: number, isAlive: (pid: nu
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs;
     const check = () => {
-      if (!isAlive(pid)) resolve();
-      else if (Date.now() >= deadline) reject(new Error(`PID ${pid} did not exit within ${timeoutMs} ms.`));
-      else setTimeout(check, 50);
+      try {
+        if (!isAlive(pid)) resolve();
+        else if (Date.now() >= deadline) reject(new Error(`PID ${pid} did not exit within ${timeoutMs} ms.`));
+        else setTimeout(check, 50);
+      } catch (error) { reject(error instanceof Error ? error : new Error(String(error))); }
     };
     check();
   });
@@ -279,6 +336,7 @@ function defaultGroupIsAlive(pid: number): boolean {
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
     let leader = "unknown";
     try { process.kill(pid, 0); leader = "alive"; } catch (leaderError) { leader = (leaderError as NodeJS.ErrnoException).code ?? "error"; }
     throw new Error(`Could not prove process group ${pid} is gone: ${code ?? "unknown"} (leader ${leader})`);

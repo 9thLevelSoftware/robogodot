@@ -7,7 +7,7 @@ import { OutputRing, type OutputPage } from "./output-ring.js";
 import { PROCESS_FORCE_STOP_MS, PROCESS_GRACEFUL_STOP_MS, PROCESS_OUTPUT_DRAIN_MS, PROCESS_START_TIMEOUT_MS } from "./limits.js";
 
 type RuntimeChild = Pick<ChildProcess, "pid" | "stdout" | "stderr" | "on" | "once" | "off" | "kill" | "exitCode" | "signalCode">;
-type SpawnOptions = { cwd: string; env: NodeJS.ProcessEnv; shell: false; windowsHide: true; stdio: ["ignore", "pipe", "pipe"] };
+type SpawnOptions = { cwd: string; env: NodeJS.ProcessEnv; shell: false; windowsHide: true; detached: boolean; stdio: ["ignore", "pipe", "pipe"] };
 
 export interface ProcessStartOptions {
   godotPath: string;
@@ -15,6 +15,8 @@ export interface ProcessStartOptions {
   scene?: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
+  /** When false, env is the complete child environment instead of an overlay on process.env. */
+  inheritEnv?: boolean;
 }
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null; at: number; error?: string }
 export interface ManagedProcess {
@@ -68,13 +70,19 @@ export class ProcessRunner {
       await this.deps.validate(options);
       if (this.current?.running) throw new Error("A managed process is already running.");
       const argv = ["--path", options.projectPath, ...(options.scene ? [options.scene] : []), ...(options.args ?? [])];
+      const environment = options.inheritEnv === false ? { ...(options.env ?? {}) } : { ...process.env, ...options.env };
       const child = this.deps.spawn(options.godotPath, argv, {
-        cwd: options.projectPath, env: { ...process.env, ...options.env }, shell: false,
-        windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        cwd: options.projectPath, env: environment, shell: false,
+        windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
       });
-      const owned = this.install(child, this.deps.childId(), child.pid, this.deps.now());
+      const owned = this.install(child, this.deps.childId(), child.pid, this.deps.now(), [environment.GODOT_MCP_TOKEN, environment.GODOT_RUNTIME_TOKEN]);
       this.current = owned;
       this.owned.set(owned.childId, owned);
+      if (child.stdout === null || child.stderr === null) {
+        try { await this.cleanupFailedStart(owned); }
+        catch (cleanupError) { throw new AggregateError([new Error("Spawned process did not provide diagnostic pipes."), cleanupError], "Managed process cleanup failed."); }
+        throw new Error("Spawned process did not provide diagnostic pipes.");
+      }
       if (child.pid === undefined) {
         await this.cleanupInvalidChild(owned);
         throw new Error("Spawned process did not provide a PID.");
@@ -110,8 +118,8 @@ export class ProcessRunner {
     return this.current ? this.stop(this.current.childId) : Promise.resolve(undefined);
   }
 
-  private install(child: RuntimeChild, childId: string, pid: number | undefined, startedAt: number): Owned {
-    const ring = new OutputRing();
+  private install(child: RuntimeChild, childId: string, pid: number | undefined, startedAt: number, secrets: readonly (string | undefined)[] = []): Owned {
+    const ring = new OutputRing({ secrets: secrets.filter((value): value is string => typeof value === "string") });
     let resolveExited!: () => void; let resolveDrained!: () => void;
     const exited = new Promise<void>((resolve) => { resolveExited = resolve; });
     const drained = new Promise<void>((resolve) => { resolveDrained = resolve; });
@@ -239,8 +247,62 @@ async function validate(options: ProcessStartOptions): Promise<void> {
   if (options.scene) { const scene = await stat(path.join(options.projectPath, ...options.scene.slice(6).split("/"))); if (!scene.isFile()) throw new Error(`Scene is not a file: ${options.scene}`); }
 }
 
+async function waitForPosixTermination(child: RuntimeChild, pid: number, timeoutMs: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error(`POSIX process tree ${pid} did not terminate within ${timeoutMs} ms.`)), timeoutMs);
+    const finish = (error?: Error) => {
+      if (settled) return; settled = true; clearTimeout(timer); child.off("exit", onExit);
+      error ? reject(error) : resolve();
+    };
+    const check = () => {
+      try {
+        if (child.exitCode !== null && !isProcessGroupAlive(pid)) finish();
+        else if (!settled) setTimeout(check, 25);
+      } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
+    };
+    const onExit = () => check();
+    child.once("exit", onExit);
+    check();
+  });
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  try { process.kill(-pid, 0); return true; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    throw new Error(`Could not prove process group ${pid} is gone: ${code ?? String(error)}.`);
+  }
+}
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try { process.kill(-pid, signal); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ESRCH") throw new Error(`Could not signal process group ${pid}: ${code ?? String(error)}.`);
+  }
+}
+
+async function terminatePosixTree(child: RuntimeChild, timeoutMs: number): Promise<void> {
+  if (child.pid === undefined) throw new Error("Cannot terminate a child without a PID.");
+  const pid = child.pid;
+  signalProcessGroup(pid, "SIGTERM");
+  if (child.exitCode === null) child.kill("SIGTERM");
+  try { await waitForPosixTermination(child, pid, timeoutMs); }
+  catch (terminationError) {
+    let escalationError: unknown;
+    try { signalProcessGroup(pid, "SIGKILL"); } catch (error) { escalationError = error; }
+    try { if (child.exitCode === null) child.kill("SIGKILL"); } catch (error) { escalationError ??= error; }
+    try { await waitForPosixTermination(child, pid, timeoutMs); }
+    catch { throw terminationError; }
+    if (escalationError !== undefined) throw escalationError;
+  }
+}
+
 async function terminateTree(child: RuntimeChild, timeoutMs: number): Promise<void> {
-  if (process.platform !== "win32") { child.kill("SIGKILL"); return; }
+  if (process.platform !== "win32") { await terminatePosixTree(child, timeoutMs); return; }
   if (child.pid === undefined) throw new Error("Cannot terminate a child without a PID.");
   await new Promise<void>((resolve, reject) => {
     const helper = nodeSpawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });

@@ -9,6 +9,7 @@ export interface ResolvedConfig {
   projectPath?: string;
   editorHost: "127.0.0.1";
   editorPort: number;
+  runtimePort: number;
   lspPort: number;
   dapPort: number;
   mode: SafetyMode;
@@ -108,10 +109,12 @@ export function resolveConfig(
     ? findGodot(platform, probes.pathValue ?? env.PATH ?? "", isExecutable, pathApi)
     : undefined;
   const discoveredProject = env.GODOT_PROJECT_PATH === undefined ? findProject(cwd, isFile, pathApi) : undefined;
+  const editorPort = readPort(env, "GODOT_MCP_PORT", 9200);
   const config: ResolvedConfig = {
     token,
     editorHost: "127.0.0.1",
-    editorPort: readPort(env, "GODOT_MCP_PORT", 9200),
+    editorPort,
+    runtimePort: readPort(env, "GODOT_RUNTIME_PORT", editorPort + 1),
     lspPort: readPort(env, "GODOT_LSP_PORT", 6005),
     dapPort: readPort(env, "GODOT_DAP_PORT", 6006),
     mode: readMode(env.GODOT_MCP_MODE),

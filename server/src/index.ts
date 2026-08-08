@@ -50,6 +50,12 @@ export interface RunServerDependencies {
   runtime?: RuntimeLifecycle;
 }
 
+export interface RuntimeServiceOptions {
+  environment?: NodeJS.ProcessEnv;
+  runtimePort?: number;
+  remoteDebugPort?: number;
+}
+
 export async function runServer(dependencies: RunServerDependencies = {}): Promise<void> {
   const config = resolveConfig(process.env, process.cwd(), process.platform);
   const logger = createLogger(config.debug ? "debug" : "info");
@@ -126,7 +132,7 @@ export async function createPhase6Services(config: ReturnType<typeof resolveConf
   };
 }
 
-export function createRuntimeService(config: ReturnType<typeof resolveConfig>, editorBridge: CoreBridge): RuntimeLifecycle {
+export function createRuntimeService(config: ReturnType<typeof resolveConfig>, editorBridge: CoreBridge, serviceOptions: RuntimeServiceOptions = {}): RuntimeLifecycle {
   const coordinator = new RuntimeSessionCoordinator({ runner: new ProcessRunner(), ...(config.projectPath ? { projectPath: config.projectPath } : {}) });
   const bootstrap = new RuntimeBootstrap(editorBridge);
   const configured = () => {
@@ -136,15 +142,16 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
   const launchIntegrated = (mode: "normal" | "debug", options: { scene?: string; args?: string[]; timeoutMs?: number; initialBreakpoints?: { path: string; lines: number[] }[] }) => {
     const paths = configured(); const scene = options.scene;
     return coordinator.integratedLaunch(mode, async (sessionId, token) => {
-      const runtimePort = Number(process.env.GODOT_RUNTIME_PORT ?? config.editorPort + 1);
-      const debugPort = Number(process.env.GODOT_REMOTE_DEBUG_PORT ?? 6007);
+      const runtimePort = serviceOptions.runtimePort ?? config.runtimePort;
+      const debugPort = serviceOptions.remoteDebugPort ?? Number(process.env.GODOT_REMOTE_DEBUG_PORT ?? 6007);
       const prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
       const client = new RuntimeBridgeClient();
       try { await client.prepare(prepared); } catch (error) { await bootstrap.cleanup(prepared); throw error; }
       let artifactsClosed = false;
       const closeArtifacts = async () => { if (artifactsClosed) return; await bootstrap.cleanup(prepared); artifactsClosed = true; };
+      const processOptions = { ...paths, args: [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...prepared.args, ...(options.args ?? [])], ...(serviceOptions.environment ? { env: serviceOptions.environment, inheritEnv: false as const } : {}) };
       return {
-        process: { ...paths, args: [...(mode === "debug" ? ["--remote-debug", `tcp://127.0.0.1:${debugPort}`] : []), ...prepared.args, ...(options.args ?? [])] },
+        process: processOptions,
         close: closeArtifacts,
         connect: async () => {
           const transport = await client.connect(prepared);

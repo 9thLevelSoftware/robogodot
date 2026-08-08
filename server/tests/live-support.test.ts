@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, platform } from "node:os";
 import { describe, expect, test, vi } from "vitest";
 import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject, closeAllInOrder, createIsolatedGodotProject, createMinimalGodotEnvironment, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
 
@@ -45,7 +45,7 @@ describe("live Godot process support", () => {
       await expect(readFile(join(isolated, "project.godot"), "utf8")).resolves.toContain("application");
       await expect(readFile(join(isolated, "phase4", "fixture.gd"), "utf8")).resolves.toContain("extends Node");
       await expect(readFile(join(isolated, ".godot", "volatile"), "utf8")).rejects.toThrow();
-    } finally { if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); }
+    } finally { if (isolated) await removeVerifiedIsolatedProject(isolated); await rm(source, { recursive: true, force: true }); }
   });
   test("rejects a source project containing a nested symlink without touching its target", async () => {
     const source = await mkdtemp(join(tmpdir(), "phase4-source-symlink-"));
@@ -102,6 +102,34 @@ describe("live Godot process support", () => {
       await rm(isolated, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
     }
   });
+  test("rejects a nested symlink in the addon source before copying and preserves its target", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-nested-link-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(join(sourceAddon, "runtime"), { recursive: true });
+    const outside = await mkdtemp(join(tmpdir(), "phase4-addon-source-nested-target-"));
+    const isolated = await mkdtemp(join(tmpdir(), "phase4-addon-isolated-"));
+    try {
+      await writeFile(join(outside, "sentinel"), "must survive");
+      await symlink(outside, join(sourceAddon, "runtime", "external"), "dir");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolated)).rejects.toThrow(/addon source.*runtime[\\/]external.*symlink|unsafe.*runtime[\\/]external/i);
+      await expect(readFile(join(outside, "sentinel"), "utf8")).resolves.toBe("must survive");
+    } finally {
+      await rm(isolated, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
+  test("rejects a nested symlink in an existing addon destination before copying and preserves its target", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(join(sourceAddon, "runtime"), { recursive: true });
+    const isolated = await mkdtemp(join(tmpdir(), "phase4-addon-isolated-"));
+    const outside = await mkdtemp(join(tmpdir(), "phase4-addon-destination-target-"));
+    try {
+      await writeFile(join(sourceAddon, "runtime", "launcher.gd"), "extends Node\\n"); await mkdir(join(isolated, "addons", "godot_control_mcp", "runtime"), { recursive: true });
+      await writeFile(join(outside, "sentinel"), "must survive"); await symlink(outside, join(isolated, "addons", "godot_control_mcp", "runtime", "external"), "dir");
+      await expect(installAddonIntoIsolatedProject(sourceAddon, isolated)).rejects.toThrow(/addon destination.*symlink|unsafe.*runtime[\\/]external/i);
+      await expect(readFile(join(outside, "sentinel"), "utf8")).resolves.toBe("must survive");
+    } finally {
+      await rm(isolated, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
   test("rejects non-directory addons paths and addon destinations without overwriting them", async () => {
     const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
     const sourceAddon = join(sourceParent, "godot_control_mcp"); await mkdir(sourceAddon); await writeFile(join(sourceAddon, "plugin.cfg"), "[plugin]\n");
@@ -138,6 +166,14 @@ describe("live Godot process support", () => {
       await expect(readFile(join(external, "do-not-remove"), "utf8")).resolves.toBe("preserve");
     } finally { await rm(external, { recursive: true, force: true }); }
   });
+  test("refuses a direct temporary child with the legacy trusted prefix unless it has an in-process capability", async () => {
+    const external = await mkdtemp(join(tmpdir(), "robogodot-phase4-forged-"));
+    try {
+      await writeFile(join(external, "do-not-remove"), "preserve");
+      await expect(removeVerifiedIsolatedProject(external)).rejects.toThrow(/capability|created by|staging/i);
+      await expect(readFile(join(external, "do-not-remove"), "utf8")).resolves.toBe("preserve");
+    } finally { await rm(external, { recursive: true, force: true }); }
+  });
   test("does not remove an isolated project when teardown proof fails", async () => {
     const source = await mkdtemp(join(tmpdir(), "phase4-cleanup-source-"));
     let isolated: string | undefined;
@@ -146,7 +182,7 @@ describe("live Godot process support", () => {
       await expect(cleanupLiveProject(isolated, async () => { throw new Error("process tree teardown was not proven"); })).rejects.toThrow(/not proven/);
       await expect(readFile(join(isolated, "sentinel"), "utf8")).resolves.toBe("must survive");
     } finally {
-      if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true });
+      if (isolated) await removeVerifiedIsolatedProject(isolated); await rm(source, { recursive: true, force: true });
     }
   });
   test("attempts every cleanup step and preserves the primary failure", async () => {
@@ -187,6 +223,11 @@ describe("live Godot process support", () => {
     await waitForPidExit(2468, 1_000, () => ++probes < 3);
     expect(probes).toBe(3);
   });
+  test("rejects when a timed PID liveness probe throws instead of escaping the timer callback", async () => {
+    let probes = 0;
+    await expect(waitForPidExit(2469, 1_000, () => { probes += 1; if (probes === 2) throw new Error("liveness probe failed"); return true; })).rejects.toThrow("liveness probe failed");
+    expect(probes).toBe(2);
+  });
   test("continuously drains output while retaining only the bounded diagnostic tail", () => {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -220,12 +261,13 @@ describe("live Godot process support", () => {
       await writeFile(join(source, "project.godot"), "[application]\n"); isolated = await createIsolatedGodotProject(source);
       const env = await createMinimalGodotEnvironment(isolated, token, 43123, {
         PATH: "/bin", GODOT_PARENT_SECRET: "do-not-inherit", AWS_SECRET_ACCESS_KEY: "also-do-not-inherit", HOME: "/parent-home",
-      });
+      }, platform, { home: "/parent-home", runtimePort: 43124 });
       expect(env.PATH).toBe("/bin"); expect(env.GODOT_MCP_TOKEN).toBe(token); expect(env.GODOT_MCP_PORT).toBe("43123");
+      expect(env.GODOT_RUNTIME_PORT).toBe("43124");
       expect(env.GODOT_PARENT_SECRET).toBeUndefined(); expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
-      expect(env.HOME).toContain(isolated); expect(env.TMPDIR).toContain(isolated);
+      expect(env.HOME).toContain(isolated); expect(env.HOME).not.toBe("/parent-home"); expect(env.TMPDIR).toContain(isolated);
     } finally {
-      if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true });
+      if (isolated) await removeVerifiedIsolatedProject(isolated); await rm(source, { recursive: true, force: true });
     }
   });
 

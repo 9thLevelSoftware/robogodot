@@ -12,7 +12,7 @@ const TOKEN_ENV = { GODOT_MCP_TOKEN: "0123456789abcdef0123456789abcdef" };
 describe("resolveConfig", () => {
   it("uses the exact foundation defaults", () => {
     expect(resolveConfig({ GODOT_MCP_TOKEN: "0123456789abcdef0123456789abcdef" }, "C:\\repo", "win32", probes())).toEqual({
-      editorHost: "127.0.0.1", editorPort: 9200, lspPort: 6005, dapPort: 6006,
+      editorHost: "127.0.0.1", editorPort: 9200, runtimePort: 9201, lspPort: 6005, dapPort: 6006,
       mode: "full", debug: false, lspAutoStart: false, token: "0123456789abcdef0123456789abcdef",
       exportRoots: [], assetProviderEnabled: false,
     });
@@ -30,7 +30,7 @@ describe("resolveConfig", () => {
 
   it("applies environment overrides", () => {
     const config = resolveConfig({ ...TOKEN_ENV, GODOT_MCP_PORT: "9300", GODOT_LSP_PORT: "7005", GODOT_DAP_PORT: "7006", GODOT_MCP_MODE: "read_only", DEBUG: "true", GODOT_PROJECT_PATH: "C:\\game" }, "C:\\repo", "win32", probes());
-    expect(config).toMatchObject({ editorPort: 9300, lspPort: 7005, dapPort: 7006, mode: "read_only", debug: true, projectPath: "C:\\game" });
+    expect(config).toMatchObject({ editorPort: 9300, runtimePort: 9301, lspPort: 7005, dapPort: 7006, mode: "read_only", debug: true, projectPath: "C:\\game" });
   });
 
   it("finds the nearest parent containing project.godot", () => {

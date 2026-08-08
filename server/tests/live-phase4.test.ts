@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,34 +9,36 @@ import { LspClient } from "../src/lsp/client.js";
 import { LspHost, terminateWindowsProcessTree } from "../src/lsp/host.js";
 import { LspSession } from "../src/lsp/session.js";
 import { createServer } from "../src/server.js";
-import { allocateLoopbackPort, captureBoundedOutput, closeAllInOrder, createIsolatedGodotProject, launchWithPortRetry, runCleanupSteps, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
+import { allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject as cleanupIsolatedProject, closeAllInOrder, createIsolatedGodotProject, launchWithPortRetry, liveTimeoutBudget, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection } from "./live-support.js";
 
 const godotPath = process.env.GODOT_PATH;
 const liveDescribe = godotPath ? describe : describe.skip;
 const sourceProjectPath = resolve(process.env.GODOT_PROJECT_PATH ?? "../tests/fixtures/godot_project");
 let projectPath = sourceProjectPath;
 let isolatedProjectPath: string | undefined;
+let activeEditor: Launched | undefined;
+let activeRawChild: ChildProcess | undefined;
+const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, reconnectMs: 0, marginMs: 5_000 });
 
 type Launched = { child: ChildProcess; capture: ReturnType<typeof captureBoundedOutput>; port: number };
 
-function launchEditor(port: number): Launched {
+async function launchEditor(port: number): Promise<Launched> {
   const child = spawn(godotPath!, ["--editor", "--headless", "--lsp-port", String(port), "--path", projectPath], {
-    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32",
   });
-  if (!child.stdout || !child.stderr) throw new Error("Godot output pipes were not created.");
+  activeRawChild = child;
+  if (!child.stdout || !child.stderr) {
+    await terminateProcessTree({ child, pid: child.pid, platform: globalThis.process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+    activeRawChild = undefined;
+    throw new Error("Godot output pipes were not created.");
+  }
   return { child, capture: captureBoundedOutput(child.stdout, child.stderr), port };
 }
 
 async function terminateEditor(process: Launched): Promise<void> {
-  try {
-    if (process.child.exitCode === null) process.child.kill("SIGTERM");
-    try { await waitForProcessExit(process.child, process.platform === "win32" ? 2_000 : 7_000); }
-    catch (signalError) {
-      if (process.platform !== "win32" || process.child.pid === undefined) throw signalError;
-      await terminateWindowsProcessTree(process.child.pid);
-      await waitForPidExit(process.child.pid, 5_000);
-    }
-  } finally { process.capture.dispose(); }
+  await terminateProcessTree({ child: process.child, pid: process.child.pid, platform: globalThis.process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+  if (activeRawChild === process.child) activeRawChild = undefined;
+  process.capture.dispose();
 }
 
 function positionAt(source: string, unique: string, offset = 0): { line: number; character: number } {
@@ -75,7 +77,7 @@ async function call<T extends Record<string, unknown>>(client: Client, name: str
 
 liveDescribe("Phase 4 live Godot 4.6 LSP acceptance (set GODOT_PATH to enable)", () => {
   beforeAll(async () => { isolatedProjectPath = await createIsolatedGodotProject(sourceProjectPath); projectPath = resolve(isolatedProjectPath); });
-  afterAll(async () => { if (isolatedProjectPath) await rm(isolatedProjectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  afterAll(async () => { if (isolatedProjectPath) await cleanupIsolatedProject(isolatedProjectPath, async () => { if (activeEditor) await terminateEditor(activeEditor); else if (activeRawChild) { await terminateProcessTree({ child: activeRawChild, pid: activeRawChild.pid, platform: globalThis.process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); activeRawChild = undefined; } }); }, TEARDOWN_TIMEOUT_MS);
   test("attaches through public MCP and exposes honest editor intelligence", async () => {
     let editor: Launched | undefined; let harness: Awaited<ReturnType<typeof mcpHarness>> | undefined; let primaryFailure: unknown;
     const diagnosticPath = resolve(projectPath, "phase4/diagnostic_error.gd");
@@ -92,6 +94,7 @@ liveDescribe("Phase 4 live Godot 4.6 LSP acceptance (set GODOT_PATH to enable)",
         terminate: terminateEditor, diagnostics: (process) => process.capture.diagnostics(),
         shouldRetry: (_error, process) => /address already in use|bind.*failed|could not listen/i.test(process.capture.diagnostics()),
       });
+      activeEditor = editor;
       // A successful TCP probe, not elapsed time, determines readiness.
       const attachedHost = new LspHost({ lspPort: editor.port, lspAutoStart: false });
       await attachedHost.ensureAvailable(); await attachedHost.close();
@@ -127,7 +130,7 @@ liveDescribe("Phase 4 live Godot 4.6 LSP acceptance (set GODOT_PATH to enable)",
       await runCleanupSteps(primaryFailure, [
         () => writeFile(diagnosticPath, diagnosticSource, "utf8"),
         () => harness?.close() ?? Promise.resolve(),
-        () => editor ? terminateEditor(editor) : Promise.resolve(),
+        async () => { if (editor) { await terminateEditor(editor); if (activeEditor === editor) activeEditor = undefined; } },
       ]);
     }
   }, 75_000);

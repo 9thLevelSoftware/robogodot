@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { cp, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -11,15 +11,16 @@ import { createRuntimeService } from "../src/index.js";
 import { createLogger } from "../src/logger.js";
 import { createServer } from "../src/server.js";
 import { terminateWindowsProcessTree } from "../src/lsp/host.js";
-import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, createIsolatedGodotProject, runCleanupSteps, waitForPidExit, waitForProcessExit } from "./live-support.js";
+import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject as cleanupIsolatedProject, createIsolatedGodotProject, createMinimalGodotEnvironment, launchWithPortRetry, liveTimeoutBudget, runCleanupSteps, terminateProcessTree, waitForPidExit } from "./live-support.js";
 
 const godotPath = process.env.GODOT_PATH;
 const sourceProject = resolve(process.env.GODOT_PROJECT_PATH ?? "../tests/fixtures/godot_project");
 const repository = resolve("..");
 const token = "phase5-live-token-0123456789abcdef";
 const liveDescribe = godotPath ? describe : describe.skip;
-let projectPath = sourceProject, isolated: string | undefined, editor: ChildProcess | undefined, capture: ReturnType<typeof captureBoundedOutput> | undefined;
+let projectPath = sourceProject, isolated: string | undefined, editor: ChildProcess | undefined, capture: ReturnType<typeof captureBoundedOutput> | undefined, childEnvironment: NodeJS.ProcessEnv | undefined;
 let editorPort = 0, runtimePort = 0, dapPort = 0, remoteDebugPort = 0;
+const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, reconnectMs: 0, marginMs: 5_000 });
 
 liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => {
   beforeAll(async () => {
@@ -27,28 +28,19 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     await mkdir(join(projectPath, "addons"), { recursive: true });
     await cp(join(repository, "addons", "godot_control_mcp"), join(projectPath, "addons", "godot_control_mcp"), { recursive: true });
     [editorPort, runtimePort, dapPort, remoteDebugPort] = await Promise.all([allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort()]);
-    editor = spawn(godotPath!, ["--editor", "--headless", "--path", projectPath, "--dap-port", String(dapPort), "--debug-server", `tcp://127.0.0.1:${remoteDebugPort}`], { env: { ...process.env, GODOT_MCP_TOKEN: token, GODOT_MCP_PORT: String(editorPort) }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    capture = captureBoundedOutput(editor.stdout!, editor.stderr!);
+    childEnvironment = await createMinimalGodotEnvironment(projectPath, token, editorPort, process.env, process.platform, { runtimePort });
+    editor = spawn(godotPath!, ["--editor", "--headless", "--path", projectPath, "--dap-port", String(dapPort), "--debug-server", `tcp://127.0.0.1:${remoteDebugPort}`], { env: childEnvironment, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
+    capture = captureBoundedOutput(editor.stdout!, editor.stderr!, 16_384, [token]);
   }, 30_000);
-  afterAll(async () => {
-    let failure: unknown;
-    await runCleanupSteps(failure, [
-      async () => { if (!editor) return; if (process.platform === "win32" && editor.pid) await terminateWindowsProcessTree(editor.pid, 7_000).catch(() => editor!.kill("SIGTERM")); else if (editor.exitCode === null) editor.kill("SIGTERM"); await waitForProcessExit(editor, 7_000); if (editor.pid) await waitForPidExit(editor.pid, 7_000); },
-      async () => { capture?.dispose(); }, async () => { if (isolated) await rm(isolated, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); },
-    ]);
-  });
+  afterAll(async () => { if (isolated) await cleanupIsolatedProject(isolated, async () => { if (!editor) return; await terminateProcessTree({ child: editor, pid: editor.pid, platform: process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); capture?.dispose(); }); }, TEARDOWN_TIMEOUT_MS);
 
   async function harness() {
     return acquireWithCleanup(async owner => {
-      const hadRuntime = Object.hasOwn(process.env, "GODOT_RUNTIME_PORT"), oldRuntime = process.env.GODOT_RUNTIME_PORT;
-      const hadDebug = Object.hasOwn(process.env, "GODOT_REMOTE_DEBUG_PORT"), oldDebug = process.env.GODOT_REMOTE_DEBUG_PORT;
-      owner.defer(async () => { hadDebug ? process.env.GODOT_REMOTE_DEBUG_PORT = oldDebug! : delete process.env.GODOT_REMOTE_DEBUG_PORT; hadRuntime ? process.env.GODOT_RUNTIME_PORT = oldRuntime! : delete process.env.GODOT_RUNTIME_PORT; });
-      process.env.GODOT_RUNTIME_PORT = String(runtimePort); process.env.GODOT_REMOTE_DEBUG_PORT = String(remoteDebugPort);
       const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${editorPort}`, token, logger: createLogger("error"), reconnectBaseMs: 20, reconnectMaxMs: 100 });
       owner.defer(async () => { await bridge.stop(); }); bridge.start();
       await expect.poll(() => bridge.getStatus().state, { timeout: 20_000, interval: 50 }).toBe("connected");
-      const config = resolveConfig({ ...process.env, GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: projectPath, GODOT_MCP_PORT: String(editorPort), GODOT_DAP_PORT: String(dapPort) }, projectPath, process.platform);
-      const runtime = createRuntimeService(config, bridge); owner.defer(() => runtime.close());
+      const config = resolveConfig({ GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: projectPath, GODOT_MCP_PORT: String(editorPort), GODOT_DAP_PORT: String(dapPort) }, projectPath, process.platform);
+      const runtime = createRuntimeService(config, bridge, { environment: childEnvironment!, runtimePort, remoteDebugPort }); owner.defer(() => runtime.close());
       const server = createServer({ bridge, runtime, debug: runtime }); owner.defer(() => server.close());
       const client = new Client({ name: "phase5-live", version: "1" }); owner.defer(() => client.close());
       const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]);

@@ -6,7 +6,7 @@ import {
 export type OutputStream = "stdout" | "stderr";
 export interface OutputRecord { cursor: number; stream: OutputStream; at: number; text: string; truncated: boolean }
 export interface OutputPage { records: OutputRecord[]; next: number; lost: number; truncated: boolean }
-export interface OutputRingOptions { maxRecords?: number; maxBytes?: number; maxLineBytes?: number }
+export interface OutputRingOptions { maxRecords?: number; maxBytes?: number; maxLineBytes?: number; secrets?: readonly string[] }
 
 interface Partial { bytes: number[]; truncated: boolean }
 
@@ -14,6 +14,7 @@ export class OutputRing {
   private readonly maxRecords: number;
   private readonly maxBytes: number;
   private readonly maxLineBytes: number;
+  private readonly secrets: readonly string[];
   private readonly partials: Record<OutputStream, Partial> = {
     stdout: { bytes: [], truncated: false }, stderr: { bytes: [], truncated: false },
   };
@@ -25,6 +26,7 @@ export class OutputRing {
     this.maxRecords = positive(options.maxRecords ?? MAX_OUTPUT_RECORDS, "maxRecords");
     this.maxBytes = positive(options.maxBytes ?? MAX_OUTPUT_BYTES, "maxBytes");
     this.maxLineBytes = positive(options.maxLineBytes ?? MAX_OUTPUT_LINE_BYTES, "maxLineBytes");
+    this.secrets = (options.secrets ?? []).filter((secret) => secret.length > 0);
   }
 
   append(stream: OutputStream, chunk: Uint8Array, at = Date.now()): void {
@@ -60,7 +62,7 @@ export class OutputRing {
     const candidates = this.records.filter((record) => record.cursor >= start);
     const selected = candidates.slice(0, limit);
     return {
-      records: selected.map(({ bytes: _bytes, ...record }) => record),
+      records: selected.map(({ bytes: _bytes, ...record }) => ({ ...record, text: this.redact(record.text) })),
       next: selected.length > 0 ? selected[selected.length - 1]!.cursor + 1 : this.cursor,
       lost,
       truncated: candidates.length > selected.length,
@@ -81,6 +83,8 @@ export class OutputRing {
       if (removed) this.retainedBytes -= removed.bytes;
     }
   }
+
+  private redact(value: string): string { return this.secrets.reduce((result, secret) => result.replaceAll(secret, "[redacted]"), value); }
 }
 
 function positive(value: number, name: string): number {

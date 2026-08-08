@@ -20,7 +20,7 @@ interface ManagedEditor {
   port: number;
   diagnostics(): string;
 }
-interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ManagedEditor; editorPort: number }
+interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ManagedEditor; editorPort: number; runtimePort: number; environment: NodeJS.ProcessEnv }
 
 const godotPath = process.env.GODOT_PATH;
 const consumerProjectInput = process.env.GODOT_CONSUMER_PROJECT_PATH;
@@ -61,44 +61,38 @@ function redactedDiagnostics(editor: { capture: ReturnType<typeof captureBounded
 
 async function terminateEditor(editor: ManagedEditor): Promise<void> {
   const { child } = editor;
-  try {
-    editor.bridge.stop();
-    await terminateProcessTree({
-      child,
-      pid: child.pid,
-      platform: process.platform,
-      terminateMs: TERMINATE_TIMEOUT_MS,
-      killMs: KILL_TIMEOUT_MS,
-      terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs),
-    });
-  } finally {
-    editor.capture.dispose();
-  }
+  editor.bridge.stop();
+  await terminateProcessTree({ child, pid: child.pid, platform: process.platform, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+  editor.capture.dispose();
 }
 
 async function prepareLiveProject(sourceProject: string, godotBinary: string): Promise<LiveProject> {
   const isolatedProjectPath = await createIsolatedGodotProject(sourceProject);
   let latestEditor: ManagedEditor | undefined;
+  let latestRawChild: ChildProcess | undefined;
+  let latestRawCapture: ReturnType<typeof captureBoundedOutput> | undefined;
   try {
     const { projectPath } = await installAddonIntoIsolatedProject(join(repository, "addons", "godot_control_mcp"), isolatedProjectPath);
+    const runtimePort = await allocateLoopbackPort();
     const editor = await launchWithPortRetry({
       attempts: LAUNCH_ATTEMPTS,
       allocatePort: allocateLoopbackPort,
       launch: async (port): Promise<ManagedEditor> => {
-        // The runtime child is spawned by production ProcessRunner, which inherits the parent HOME; keep Godot's user:// root identical while the config/cache/temp roots remain isolated.
-        const sharedGodotHome = process.env.HOME ?? process.env.USERPROFILE;
-        const childEnvironment = await createMinimalGodotEnvironment(projectPath, token, port, process.env, process.platform, sharedGodotHome ? { home: sharedGodotHome } : {});
+        const childEnvironment = await createMinimalGodotEnvironment(projectPath, token, port, process.env, process.platform, { runtimePort });
         const child = spawn(godotBinary, ["--editor", "--headless", "--path", projectPath], {
           env: childEnvironment,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
           detached: process.platform !== "win32",
         });
+        latestRawChild = child;
         if (!child.stdout || !child.stderr) throw new Error("Godot diagnostic pipes were not created.");
         const capture = captureBoundedOutput(child.stdout, child.stderr, 16_384, [token]);
+        latestRawCapture = capture;
         const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${port}`, token, logger: createLogger("error") });
         const managed: ManagedEditor = { child, capture, bridge, port, diagnostics: () => redactedDiagnostics({ capture }) };
         latestEditor = managed;
+        latestRawChild = undefined;
         bridge.start();
         return managed;
       },
@@ -113,11 +107,15 @@ async function prepareLiveProject(sourceProject: string, godotBinary: string): P
       shouldRetry: (_error, managed) => /address already in use|ERR_ALREADY_IN_USE|could not listen[^\n]*error 22/i.test(managed.diagnostics()),
     });
     editor.bridge.stop();
-    return { projectPath, isolatedProjectPath: projectPath, editor, editorPort: editor.port };
+    const environment = await createMinimalGodotEnvironment(projectPath, token, editor.port, process.env, process.platform, { runtimePort });
+    return { projectPath, isolatedProjectPath: projectPath, editor, editorPort: editor.port, runtimePort, environment };
   } catch (error) {
     await runCleanupSteps(error, [async () => {
       if (latestEditor) await cleanupIsolatedProject(isolatedProjectPath, () => terminateEditor(latestEditor!));
-      else await removeVerifiedIsolatedProject(isolatedProjectPath);
+      else if (latestRawChild) {
+        await terminateProcessTree({ child: latestRawChild, pid: latestRawChild.pid, platform: process.platform, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+        latestRawCapture?.dispose();
+      } else await removeVerifiedIsolatedProject(isolatedProjectPath);
     }]);
     throw error;
   }
@@ -130,7 +128,6 @@ async function cleanupLiveProject(liveProject: LiveProject | undefined): Promise
 
 async function createHarness(liveProject: LiveProject, clientName: string) {
   return acquireWithCleanup(async owner => {
-    const runtimePort = await allocateLoopbackPort();
     const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${liveProject.editorPort}`, token, logger: createLogger("error") });
     owner.defer(async () => { bridge.stop(); });
     bridge.start();
@@ -140,11 +137,9 @@ async function createHarness(liveProject: LiveProject, clientName: string) {
       diagnostics: () => redactedDiagnostics(liveProject.editor),
       timeoutMs: CONNECT_TIMEOUT_MS,
     });
-    const configEnvironment = { ...process.env, GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: liveProject.projectPath, GODOT_MCP_PORT: String(liveProject.editorPort), GODOT_RUNTIME_PORT: String(runtimePort) };
+    const configEnvironment = { GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: liveProject.projectPath, GODOT_MCP_PORT: String(liveProject.editorPort), GODOT_RUNTIME_PORT: String(liveProject.runtimePort) };
     const config = resolveConfig(configEnvironment, liveProject.projectPath, process.platform);
-    // Runtime production code derives its fallback from config.editorPort + 1; bind that local config value to this harness port without mutating process.env.
-    config.editorPort = runtimePort - 1;
-    const runtime = createRuntimeService(config, bridge);
+    const runtime = createRuntimeService(config, bridge, { environment: liveProject.environment, runtimePort: liveProject.runtimePort });
     owner.defer(() => runtime.close());
     const server = createServer({ bridge, runtime, debug: runtime });
     owner.defer(() => server.close());
