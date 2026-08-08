@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { ProcessRunner } from "../src/runtime/process.js";
 import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
+import { redactRuntimeError } from "../src/errors.js";
 
 async function harness(runtime?: any) { const server = createServer({ runtime }); const client = new Client({ name: "runtime", version: "1" }); const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]); return { client, close: async () => { await client.close(); await server.close(); } }; }
 
@@ -83,6 +84,42 @@ describe("public runtime process tools", () => {
       const body = JSON.stringify(result);
       expect(body).not.toContain(token);
       expect(body).toContain("spawn failed with [redacted]");
+    } finally { await h.close(); }
+  });
+
+  it("redacts bootstrap and connect failures at the MCP registry boundary", async () => {
+    const token = "bootstrap-connect-token-012345678901234567890123";
+    const runtime = {
+      redactError: (error: unknown) => redactRuntimeError(error, [token]),
+      launch: vi.fn()
+        .mockRejectedValueOnce(new Error(`safe bootstrap failure: ${token}`))
+        .mockRejectedValueOnce(new Error(`safe connect failure: ${token}`)),
+    };
+    const h = await harness(runtime);
+    try {
+      for (const safeMessage of ["safe bootstrap failure", "safe connect failure"]) {
+        const result = await h.client.callTool({ name: "godot_run_project", arguments: {} });
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result)).not.toContain(token);
+        expect((result.content as any)[0].text).toContain(safeMessage);
+        expect(result.structuredContent).toBeUndefined();
+      }
+    } finally { await h.close(); }
+  });
+
+  it("redacts retained final-stop failures at the MCP registry boundary", async () => {
+    const token = "retained-stop-token-012345678901234567890123";
+    const runtime = {
+      redactError: (error: unknown) => redactRuntimeError(error, [token]),
+      stop: vi.fn().mockRejectedValue(new Error(`safe retained cleanup failure: ${token}`)),
+    };
+    const h = await harness(runtime);
+    try {
+      const result = await h.client.callTool({ name: "godot_stop_project", arguments: { sessionId: "a".repeat(32) } });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(token);
+      expect((result.content as any)[0].text).toContain("safe retained cleanup failure");
+      expect(result.structuredContent).toBeUndefined();
     } finally { await h.close(); }
   });
 });

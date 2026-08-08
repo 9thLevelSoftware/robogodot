@@ -1,11 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { GodotMcpError } from "../errors.js";
-import { registerTool } from "../registry.js";
+import { registerTool, type ToolDefinition } from "../registry.js";
 import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeStopResult } from "../runtime/session.js";
 
 export interface RuntimeLaunchOptions { scene?: string; args?: string[] }
 export interface RuntimeToolService {
+  redactError?(error: unknown): unknown;
   launch(mode: RuntimeMode, options: RuntimeLaunchOptions): Promise<RuntimeSessionSnapshot>;
   stop(sessionId: string): Promise<RuntimeStopResult>;
   output(sessionId: string, since: number, limit: number): Promise<RuntimeOutput>;
@@ -52,24 +53,25 @@ const unavailable = (): never => { throw new GodotMcpError("not_connected", "The
 export const disconnectedRuntime: RuntimeToolService = { launch: async () => unavailable(), stop: async () => unavailable(), output: async () => unavailable() };
 
 export function registerRuntimeTools(server: McpServer, service: RuntimeToolService): void {
-  registerTool(server, { name: "godot_run_project", description: "Launch one managed Godot project runtime session.", inputSchema: runInput, outputSchema: runOutput,
+  const registerRuntimeTool = <Input extends Record<string, unknown>, Output extends Record<string, unknown>>(definition: ToolDefinition<Input, Output>) => registerTool(server, definition, service.redactError?.bind(service));
+  registerRuntimeTool({ name: "godot_run_project", description: "Launch one managed Godot project runtime session.", inputSchema: runInput, outputSchema: runOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     handler: async (input: { scene?: string; arguments?: string[] }) => {
       validateArguments(input.arguments);
       const value = await service.launch("normal", { ...(input.scene ? { scene: input.scene } : {}), ...(input.arguments ? { args: input.arguments } : {}) });
       return normalizeLaunch(value);
     } });
-  registerTool(server, { name: "godot_stop_project", description: "Stop the exact managed runtime session and all attached runtime channels.", inputSchema: stopInput, outputSchema: stopOutput,
+  registerRuntimeTool({ name: "godot_stop_project", description: "Stop the exact managed runtime session and all attached runtime channels.", inputSchema: stopInput, outputSchema: stopOutput,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string }) => normalizeStop(await service.stop(input.sessionId)) });
-  registerTool(server, { name: "godot_run_output", description: "Read a bounded cursor page of normalized managed-process output.", inputSchema: outputInput, outputSchema: pageOutput,
+  registerRuntimeTool({ name: "godot_run_output", description: "Read a bounded cursor page of normalized managed-process output.", inputSchema: outputInput, outputSchema: pageOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; since: number; limit: number }) => normalizePage(await service.output(input.sessionId, input.since, input.limit)) });
-  registerTool(server, { name: "godot_runtime_scene_tree", description: "Read a bounded live runtime scene hierarchy.", inputSchema: sceneTreeInput, outputSchema: treeOutput,
+  registerRuntimeTool({ name: "godot_runtime_scene_tree", description: "Read a bounded live runtime scene hierarchy.", inputSchema: sceneTreeInput, outputSchema: treeOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; maxDepth: number }) => normalizeTree(await bridgeOperation(service, service.sceneTree)(input.sessionId, input.maxDepth)) });
-  registerTool(server, { name: "godot_runtime_get_node", description: "Read allowlisted properties from one live runtime node.", inputSchema: nodeInput, outputSchema: nodeOutput,
+  registerRuntimeTool({ name: "godot_runtime_get_node", description: "Read allowlisted properties from one live runtime node.", inputSchema: nodeInput, outputSchema: nodeOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; path: string; properties: string[] }) => normalizeNode(await bridgeOperation(service, service.getNode)(input.sessionId, input.path, input.properties)) });
-  registerTool(server, { name: "godot_runtime_input", description: "Inject one bounded named action, key, or mouse-button operation.", inputSchema, outputSchema: inputOutput,
+  registerRuntimeTool({ name: "godot_runtime_input", description: "Inject one bounded named action, key, or mouse-button operation.", inputSchema, outputSchema: inputOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (value: any) => { const input = value.kind === "action" ? { kind: value.kind, action: value.action, mode: value.mode, holdMs: value.holdMs } : value.kind === "key" ? { kind: value.kind, keycode: value.keycode, pressed: value.pressed, holdMs: value.holdMs } : { kind: value.kind, button: value.button, pressed: value.pressed, holdMs: value.holdMs }; return normalizeInput(await bridgeOperation(service, service.input)(value.sessionId, input)); } });
-  registerTool(server, { name: "godot_runtime_screenshot", description: "Capture and verify one contained runtime viewport PNG.", inputSchema: screenshotInput, outputSchema: screenshotOutput,
+  registerRuntimeTool({ name: "godot_runtime_screenshot", description: "Capture and verify one contained runtime viewport PNG.", inputSchema: screenshotInput, outputSchema: screenshotOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; name?: string }) => normalizeScreenshot(await bridgeOperation(service, service.screenshot)(input.sessionId, input.name)) });
 }
 

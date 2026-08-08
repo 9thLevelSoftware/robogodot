@@ -289,6 +289,30 @@ describe("ProcessRunner", () => {
     expect(query).toHaveBeenCalled();
   });
 
+  it("does not treat leader disappearance as proof when a descendant appears after the initial Windows snapshot", async () => {
+    const root = { pid: 1234, parentPid: 1, creationDate: "root" };
+    const lateDescendant = { pid: 1236, parentPid: 1234, creationDate: "late-descendant" };
+    let taskkillStarted = false;
+    let postTaskkillQueries = 0;
+    const query = vi.fn(async () => {
+      if (!taskkillStarted) return [root];
+      postTaskkillQueries += 1;
+      return postTaskkillQueries === 1 ? [lateDescendant] : [];
+    });
+    const owned = child();
+    const spawn = vi.fn().mockReturnValue(owned);
+    const taskkill = vi.fn(async () => {
+      taskkillStarted = true;
+      owned.exitCode = 0;
+      queueMicrotask(() => { owned.emit("exit", 0, "SIGKILL"); owned.stdout.emit("close"); owned.stderr.emit("close"); });
+    });
+    const value = await started({ runner: new ProcessRunner({ spawn, validate: vi.fn().mockResolvedValue(undefined), platform: "win32", windowsProcessQuery: query, terminateWindowsProcessTree: taskkill } as any), owned, spawn, terminateTree: vi.fn() });
+
+    await expect(value.runner.stop(value.managed.childId)).resolves.toMatchObject({ forced: true });
+    expect(postTaskkillQueries).toBeGreaterThanOrEqual(2);
+    expect(taskkill).toHaveBeenCalledWith(1234, expect.any(Number));
+  });
+
   it("retains the default Windows ProcessRunner owner when taskkill times out before proof", async () => {
     vi.useFakeTimers();
     try {

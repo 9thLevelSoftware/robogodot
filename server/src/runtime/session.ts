@@ -51,6 +51,11 @@ export class RuntimeSessionCoordinator {
 
   get state(): RuntimeSessionState { return this.owned?.state ?? "idle"; }
 
+  redactError(error: unknown): Error {
+    const secret = this.owned?.secret;
+    return redactRuntimeError(error, secret ? [secret] : []);
+  }
+
   async debugLaunch(options: ProcessStartOptions, attach: RuntimeDebugAttach): Promise<RuntimeSessionSnapshot> {
     const deadline = Date.now() + Math.max(1, Math.min(60_000, attach.timeoutMs));
     const session = await this.launch("debug", options, deadline);

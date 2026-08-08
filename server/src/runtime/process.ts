@@ -386,7 +386,22 @@ export async function verifyWindowsProcessTree(pid: number, timeoutMs: number, s
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
     const current = await query(Math.max(1, deadline - Date.now()));
-    const alive = snapshot.filter(identity => current.some(record => record.pid === identity.pid && record.creationDate === identity.creationDate));
+    const ownedPids = new Set(snapshot.map(identity => identity.pid));
+    const alive: WindowsProcessIdentity[] = [];
+    const pending = [...current];
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (let index = pending.length - 1; index >= 0; index -= 1) {
+        const record = pending[index]!;
+        const isOwnedIdentity = snapshot.some(identity => identity.pid === record.pid && identity.creationDate === record.creationDate);
+        if (!isOwnedIdentity && !ownedPids.has(record.parentPid)) continue;
+        pending.splice(index, 1);
+        alive.push(record);
+        if (!ownedPids.has(record.pid)) ownedPids.add(record.pid);
+        progressed = true;
+      }
+    }
     if (alive.length === 0) return;
     const left = deadline - Date.now();
     if (left <= 0) throw new Error(`Windows owned process tree ${pid} remains alive after taskkill.`);

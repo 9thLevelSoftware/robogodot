@@ -374,6 +374,59 @@ describe("RuntimeSessionCoordinator", () => {
     await rm(userRoot, { recursive: true, force: true });
   });
 
+  it("retains the same staged owner when the real ProcessRunner rejects an unproven failed start", async () => {
+    vi.useFakeTimers();
+    const userRoot = await realpath(await mkdtemp(`${tmpdir()}/robogodot-session-start-stage-`));
+    try {
+      const sessionId = "f".repeat(32);
+      const sessionRootPath = join(userRoot, ".mcp", sessionId);
+      await mkdir(sessionRootPath, { recursive: true });
+      const token = "t".repeat(64);
+      const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockResolvedValue({
+        userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 1,
+        launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"),
+        bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn",
+      }) });
+      const config = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: 9301, scene: "res://main.tscn" });
+      const cleanup = vi.fn(async () => bootstrap.cleanup(config));
+      const child = new EventEmitter() as EventEmitter & { pid: number; stdout: EventEmitter; stderr: EventEmitter; kill: ReturnType<typeof vi.fn>; exitCode: number | null; signalCode: NodeJS.Signals | null };
+      child.pid = 7890; child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = vi.fn().mockReturnValue(true); child.exitCode = null; child.signalCode = null;
+      const terminateTree = vi.fn()
+        .mockRejectedValueOnce(new Error("startup tree proof unavailable"))
+        .mockRejectedValueOnce(new Error("coordinator tree proof unavailable"))
+        .mockImplementationOnce(async (exact: any) => { exact.exitCode = 137; exact.emit("exit", null, "SIGKILL"); exact.stdout.emit("close"); exact.stderr.emit("close"); });
+      const spawn = vi.fn().mockReturnValue(child);
+      const runner = new ProcessRunner({
+        spawn, terminateTree, verifyTree: vi.fn().mockResolvedValue(undefined),
+        validate: vi.fn().mockResolvedValue(undefined), platform: "linux",
+      });
+      const coordinator = new RuntimeSessionCoordinator({ runner, sessionId: () => sessionId, secret: () => token });
+      const prepared = { process: { godotPath: "godot", projectPath: "game" }, connect: vi.fn(), close: cleanup };
+      const launch = coordinator.integratedLaunch("normal", async () => prepared);
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(child.listenerCount("error")).toBeGreaterThan(0));
+      child.emit("error", new Error("startup failed"));
+      const failedLaunch = launch.catch(error => error);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(failedLaunch).resolves.toMatchObject({ message: expect.stringMatching(/startup failed|tree proof/) });
+
+      await expect(readFile(join(sessionRootPath, "bridge-config-v1.json"), "utf8")).resolves.toContain(sessionId);
+      expect(cleanup).not.toHaveBeenCalled();
+      expect(terminateTree).toHaveBeenCalledTimes(2);
+      await expect(coordinator.launch("normal", { godotPath: "godot", projectPath: "game" })).rejects.toMatchObject({ code: "godot_error" });
+
+      const stopping = coordinator.stop(sessionId);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(stopping).resolves.toMatchObject({ sessionId });
+      expect(terminateTree).toHaveBeenCalledTimes(3);
+      expect(cleanup).toHaveBeenCalledOnce();
+      await expect(readFile(join(sessionRootPath, "bridge-config-v1.json"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(userRoot, { recursive: true, force: true });
+      vi.useRealTimers();
+    }
+  });
+
   it("redacts a token-bearing asynchronous runtime connect failure before serialization", async () => {
     const token = "runtime-connect-token-012345678901234567890123";
     const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };

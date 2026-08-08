@@ -165,6 +165,7 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
     }, mode === "debug" ? { host: "127.0.0.1", port: config.dapPort, timeoutMs: options.timeoutMs ?? 15_000, ...(options.initialBreakpoints ? { initialBreakpoints: options.initialBreakpoints } : {}) } : undefined);
   };
   return {
+    redactError: coordinator.redactError.bind(coordinator),
     launch: (mode, options) => mode === "normal" ? launchIntegrated("normal", options) : launchIntegrated("debug", options),
     stop: coordinator.stop.bind(coordinator), output: coordinator.output.bind(coordinator), sceneTree: coordinator.sceneTree.bind(coordinator), getNode: coordinator.getNode.bind(coordinator), input: coordinator.input.bind(coordinator), screenshot: coordinator.screenshot.bind(coordinator),
     debugLaunch: options => launchIntegrated("debug", options), debugSetBreakpoints: coordinator.debugSetBreakpoints.bind(coordinator), debugContinue: coordinator.debugContinue.bind(coordinator), debugStep: coordinator.debugStep.bind(coordinator), debugStack: coordinator.debugStack.bind(coordinator), debugInspect: coordinator.debugInspect.bind(coordinator), close: coordinator.close.bind(coordinator),

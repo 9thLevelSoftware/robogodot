@@ -27,6 +27,7 @@ export function bindPolicy(server: ToolRegistrar, policy: PolicyBundle): void {
 export function registerTool<Input extends Record<string, unknown>, Output extends Record<string, unknown>>(
   server: ToolRegistrar,
   definition: ToolDefinition<Input, Output>,
+  errorRedactor?: (error: unknown) => unknown,
 ): void {
   let names = registeredNames.get(server);
   if (!names) {
@@ -96,7 +97,7 @@ export function registerTool<Input extends Record<string, unknown>, Output exten
       if (error instanceof GodotMcpError && error.code === "blocked_by_policy") outcome = "blocked";
       else outcome = "error";
       if (error instanceof GodotMcpError) code = error.code;
-      return toToolError(error) as unknown as CallToolResult;
+      return toToolError(errorRedactor ? errorRedactor(error) : error) as unknown as CallToolResult;
     } finally {
       if (policy) {
         policy.audit.record({
