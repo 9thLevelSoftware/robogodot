@@ -20,7 +20,10 @@ const token = "phase5-live-token-0123456789abcdef";
 const liveDescribe = godotPath ? describe : describe.skip;
 let projectPath = sourceProject, isolated: string | undefined, editor: ChildProcess | undefined, capture: ReturnType<typeof captureBoundedOutput> | undefined, childEnvironment: NodeJS.ProcessEnv | undefined;
 let editorPort = 0, runtimePort = 0, dapPort = 0, remoteDebugPort = 0;
-const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, reconnectMs: 0, marginMs: 5_000 });
+interface SuiteOwner { close(): Promise<void> }
+const suiteOwners = new Set<SuiteOwner>();
+function retainSuiteOwner(close: () => Promise<void>): SuiteOwner { const owner: SuiteOwner = { async close() { await close(); suiteOwners.delete(owner); } }; suiteOwners.add(owner); return owner; }
+const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, proofMs: process.platform === "win32" ? 7_000 : 0, reconnectMs: 0, marginMs: 5_000 });
 
 liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => {
   beforeAll(async () => {
@@ -32,10 +35,10 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     editor = spawn(godotPath!, ["--editor", "--headless", "--path", projectPath, "--dap-port", String(dapPort), "--debug-server", `tcp://127.0.0.1:${remoteDebugPort}`], { env: childEnvironment, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     capture = captureBoundedOutput(editor.stdout!, editor.stderr!, 16_384, [token]);
   }, 30_000);
-  afterAll(async () => { if (isolated) await cleanupIsolatedProject(isolated, async () => { if (!editor) return; await terminateProcessTree({ child: editor, pid: editor.pid, platform: process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); capture?.dispose(); }); }, TEARDOWN_TIMEOUT_MS);
+  afterAll(async () => { for (const owner of [...suiteOwners]) { try { await owner.close(); } catch { /* preserve staging when ownership remains unproven */ } } if (suiteOwners.size > 0) throw new Error("Runtime cleanup ownership remains unproven; preserving staged project."); if (isolated) await cleanupIsolatedProject(isolated, async () => { if (!editor) return; await terminateProcessTree({ child: editor, pid: editor.pid, platform: process.platform, terminateMs: 7_000, killMs: 2_000, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) }); capture?.dispose(); }); }, TEARDOWN_TIMEOUT_MS);
 
   async function harness() {
-    return acquireWithCleanup(async owner => {
+    const acquired = await acquireWithCleanup(async owner => {
       const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${editorPort}`, token, logger: createLogger("error"), reconnectBaseMs: 20, reconnectMaxMs: 100 });
       owner.defer(async () => { await bridge.stop(); }); bridge.start();
       await expect.poll(() => bridge.getStatus().state, { timeout: 20_000, interval: 50 }).toBe("connected");
@@ -46,6 +49,8 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]);
       return { client, close: () => owner.close() };
     });
+    const suiteOwner = retainSuiteOwner(acquired.close);
+    return { client: acquired.client, close: () => suiteOwner.close() };
   }
   async function call<T = any>(client: Client, name: string, args: Record<string, unknown>): Promise<T> { const result = await client.callTool({ name, arguments: args }); if (result.isError) throw new Error((result.content[0] as any).text); return result.structuredContent as T; }
   async function waitCall<T = any>(client: Client, name: string, args: Record<string, unknown>, timeout = 10_000): Promise<T> { const deadline = Date.now() + timeout; let last: unknown; while (Date.now() < deadline) { try { return await call<T>(client, name, args); } catch (error) { last = error; await new Promise(resolve => setTimeout(resolve, 50)); } } throw last; }

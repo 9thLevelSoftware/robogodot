@@ -36,8 +36,7 @@ const UNIX_EXECUTABLES = ["godot4", "godot"];
 
 function readPort(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];
-  if (raw === undefined) return fallback;
-  const value = Number(raw);
+  const value = raw === undefined ? fallback : Number(raw);
   if (!Number.isInteger(value) || value < 1 || value > 65535) {
     throw new Error(`${name} must be an integer between 1 and 65535`);
   }

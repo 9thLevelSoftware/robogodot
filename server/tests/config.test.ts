@@ -73,6 +73,11 @@ describe("resolveConfig", () => {
     expect(() => resolveConfig({ ...TOKEN_ENV, GODOT_MCP_PORT: value }, "C:\\repo", "win32", probes())).toThrow(/GODOT_MCP_PORT/);
   });
 
+  it("rejects the editor-port maximum when its implicit runtime port would overflow", () => {
+    expect(() => resolveConfig({ ...TOKEN_ENV, GODOT_MCP_PORT: "65535" }, "C:\\repo", "win32", probes()))
+      .toThrow(/GODOT_RUNTIME_PORT/);
+  });
+
   it("rejects an invalid mode", () => {
     expect(() => resolveConfig({ ...TOKEN_ENV, GODOT_MCP_MODE: "unsafe" }, "C:\\repo", "win32", probes())).toThrow(/GODOT_MCP_MODE/);
   });

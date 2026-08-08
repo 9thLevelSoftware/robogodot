@@ -27,13 +27,30 @@ export async function closeAllInOrder(steps: Array<() => Promise<void>>): Promis
 export interface CleanupOwner { defer(step: () => void | Promise<void>): void; close(): Promise<void> }
 
 export async function acquireWithCleanup<T>(setup: (owner: CleanupOwner) => Promise<T>): Promise<T> {
-  const steps: Array<() => Promise<void>> = []; let closed = false;
+  const steps: Array<{ run: () => Promise<void>; done: boolean }> = []; let closed = false; let closing: Promise<void> | undefined;
   const owner: CleanupOwner = {
-    defer(step) { if (closed) throw new Error("Cleanup ownership is already closed."); steps.unshift(async () => { await step(); }); },
-    async close() { if (closed) return; closed = true; await runCleanupSteps(undefined, steps); },
+    defer(step) { if (closed) throw new Error("Cleanup ownership is already closed."); steps.unshift({ run: async () => { await step(); }, done: false }); },
+    async close() {
+      if (closed) return;
+      if (closing) return closing;
+      closing = (async () => {
+        let firstFailure: unknown;
+        for (const step of steps) {
+          if (step.done) continue;
+          try { await step.run(); step.done = true; } catch (error) { firstFailure ??= error; }
+        }
+        if (firstFailure !== undefined) throw firstFailure;
+        closed = true;
+      })();
+      try { await closing; } finally { closing = undefined; }
+    },
   };
   try { return await setup(owner); }
-  catch (error) { await runCleanupSteps(error, steps); closed = true; throw error; }
+  catch (error) {
+    try { await owner.close(); }
+    catch (cleanupError) { if (error instanceof Error) error.message += `\nCleanup failure: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`; }
+    throw error;
+  }
 }
 
 const ISOLATED_PROJECT_PREFIX = "robogodot-phase4-";
@@ -360,6 +377,8 @@ export async function terminateProcessTree(options: {
   isGroupAlive?: (pid: number) => boolean;
   signalGroup?: (pid: number, signal: NodeJS.Signals) => void;
   terminateWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<void>;
+  /** Explicit tree-identity proof, not merely leader PID absence. */
+  verifyWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<void>;
 }): Promise<void> {
   const platform = options.platform ?? process.platform;
   const pid = options.pid;
@@ -377,13 +396,15 @@ export async function terminateProcessTree(options: {
   const isGroupAlive = options.isGroupAlive ?? defaultGroupIsAlive;
   const signalGroup = options.signalGroup ?? defaultSignalGroup;
   if (platform === "win32") {
+    if (!options.verifyWindowsProcessTree) throw new Error("Windows process-tree termination proof is unavailable.");
     if (options.child.exitCode !== null) {
-      await waitForPidExit(pid, options.terminateMs, defaultPidIsAlive);
+      await options.verifyWindowsProcessTree(pid, options.terminateMs);
       return;
     }
     if (!options.terminateWindowsProcessTree) throw new Error("Windows process-tree termination proof is unavailable.");
     await options.terminateWindowsProcessTree(pid, options.terminateMs);
-    await waitForChildAndGroup(options.child, pid, options.terminateMs, options.isGroupAlive ?? defaultPidIsAlive);
+    await options.verifyWindowsProcessTree(pid, options.terminateMs);
+    await waitForChildAndGroup(options.child, pid, options.killMs, options.isGroupAlive ?? defaultPidIsAlive);
     return;
   }
   if (isGroupAlive(pid)) signalGroup(pid, "SIGTERM");
@@ -490,8 +511,8 @@ export function waitForProcessConnection(options: {
 }
 
 export function liveTimeoutBudget(options: {
-  attempts: number; connectMs: number; terminateMs: number; killMs?: number; reconnectMs: number; marginMs: number;
+  attempts: number; connectMs: number; terminateMs: number; killMs?: number; proofMs?: number; reconnectMs: number; marginMs: number;
 }): number {
-  const killMs = options.killMs ?? 0;
-  return options.attempts * (options.connectMs + options.terminateMs + killMs) + options.reconnectMs + options.terminateMs + killMs + options.marginMs;
+  const killMs = options.killMs ?? 0; const proofMs = options.proofMs ?? 0;
+  return options.attempts * (options.connectMs + options.terminateMs + killMs + proofMs) + options.reconnectMs + options.terminateMs + killMs + proofMs + options.marginMs;
 }

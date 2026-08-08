@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/server.js";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { ProcessRunner } from "../src/runtime/process.js";
+import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
 
 async function harness(runtime?: any) { const server = createServer({ runtime }); const client = new Client({ name: "runtime", version: "1" }); const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]); return { client, close: async () => { await client.close(); await server.close(); } }; }
 
@@ -39,5 +43,30 @@ describe("public runtime process tools", () => {
       expect(output.outputSchema).toMatchObject({ required: expect.arrayContaining(["sessionId", "running", "records", "next", "lost", "truncated"]), additionalProperties: false }); expect((output.outputSchema as any).properties).not.toHaveProperty("hint");
       const result = await h.client.callTool({ name: "godot_run_project", arguments: {} }); expect(result).toMatchObject({ structuredContent: { sessionId: "c".repeat(32), pid: 6 } }); expect(result.structuredContent).not.toHaveProperty("bridgeTransport");
     } finally { await h.close(); }
+  });
+
+  it("redacts a generated runtime token from structured public exit metadata", async () => {
+    const token = "runtime-token-012345678901234567890123456789";
+    const child = new EventEmitter() as EventEmitter & { pid: number; stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn>; exitCode: number | null; signalCode: NodeJS.Signals | null };
+    child.pid = 4321; child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = vi.fn(() => true); child.exitCode = null; child.signalCode = null;
+    const runner = new ProcessRunner({ spawn: vi.fn(() => child) as any, validate: vi.fn().mockResolvedValue(undefined), verifyTree: vi.fn().mockResolvedValue(undefined) } as any);
+    const coordinator = new RuntimeSessionCoordinator({ runner, secret: () => token });
+    const h = await harness(coordinator);
+    let sessionId: string | undefined;
+    try {
+      const launching = h.client.callTool({ name: "godot_run_project", arguments: {} });
+      await vi.waitFor(() => expect(child.listenerCount("spawn")).toBe(1));
+      child.emit("spawn");
+      const launch = await launching;
+      sessionId = (launch.structuredContent as any).sessionId;
+      child.emit("error", new Error(`spawn failed with ${token}`));
+      child.exitCode = 1; child.emit("exit", 1, null); child.stdout.emit("close"); child.stderr.emit("close");
+      const output = await h.client.callTool({ name: "godot_run_output", arguments: { sessionId, since: 0, limit: 10 } });
+      expect(JSON.stringify(output.structuredContent)).not.toContain(token);
+      expect((output.structuredContent as any).exit.error).toBe("spawn failed with [redacted]");
+    } finally {
+      if (sessionId) await coordinator.stop(sessionId).catch(() => undefined);
+      await h.close();
+    }
   });
 });

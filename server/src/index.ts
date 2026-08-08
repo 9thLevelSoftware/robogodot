@@ -54,6 +54,9 @@ export interface RuntimeServiceOptions {
   environment?: NodeJS.ProcessEnv;
   runtimePort?: number;
   remoteDebugPort?: number;
+  runner?: Pick<ProcessRunner, "start" | "stop" | "stopCurrent">;
+  bootstrap?: Pick<RuntimeBootstrap, "prepare" | "cleanup">;
+  runtimeClientFactory?: () => Pick<RuntimeBridgeClient, "prepare" | "connect" | "request" | "close">;
 }
 
 export async function runServer(dependencies: RunServerDependencies = {}): Promise<void> {
@@ -133,8 +136,8 @@ export async function createPhase6Services(config: ReturnType<typeof resolveConf
 }
 
 export function createRuntimeService(config: ReturnType<typeof resolveConfig>, editorBridge: CoreBridge, serviceOptions: RuntimeServiceOptions = {}): RuntimeLifecycle {
-  const coordinator = new RuntimeSessionCoordinator({ runner: new ProcessRunner(), ...(config.projectPath ? { projectPath: config.projectPath } : {}) });
-  const bootstrap = new RuntimeBootstrap(editorBridge);
+  const coordinator = new RuntimeSessionCoordinator({ runner: serviceOptions.runner ?? new ProcessRunner(), ...(config.projectPath ? { projectPath: config.projectPath } : {}) });
+  const bootstrap = serviceOptions.bootstrap ?? new RuntimeBootstrap(editorBridge);
   const configured = () => {
     if (!config.godotPath || !config.projectPath) throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Set GODOT_PATH and GODOT_PROJECT_PATH before launching a managed runtime.");
     return { godotPath: config.godotPath, projectPath: config.projectPath };
@@ -145,7 +148,7 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
       const runtimePort = serviceOptions.runtimePort ?? config.runtimePort;
       const debugPort = serviceOptions.remoteDebugPort ?? Number(process.env.GODOT_REMOTE_DEBUG_PORT ?? 6007);
       const prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
-      const client = new RuntimeBridgeClient();
+      const client = serviceOptions.runtimeClientFactory?.() ?? new RuntimeBridgeClient();
       try { await client.prepare(prepared); } catch (error) { await bootstrap.cleanup(prepared); throw error; }
       let artifactsClosed = false;
       const closeArtifacts = async () => { if (artifactsClosed) return; await bootstrap.cleanup(prepared); artifactsClosed = true; };

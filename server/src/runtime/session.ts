@@ -110,7 +110,11 @@ export class RuntimeSessionCoordinator {
     const owned = this.owned;
     if (!owned || owned.id !== sessionId || !owned.process || !["running", "debug_ready", "failed"].includes(owned.state)) throw invalidSession();
     if (owned.state === "failed" && owned.process.running) throw invalidSession();
-    try { return { sessionId, running: owned.process.running, ...(owned.process.exit ? { exit: owned.process.exit } : {}), ...owned.process.output(since, limit) }; }
+    try {
+      const page = owned.process.output(since, limit);
+      const exit = owned.process.exit ? { ...owned.process.exit, ...(owned.process.exit.error ? { error: redactRuntimeSecret(owned.process.exit.error, owned.secret) } : {}) } : undefined;
+      return { sessionId, running: owned.process.running, ...(exit ? { exit } : {}), ...page, records: page.records.map(record => ({ ...record, text: redactRuntimeSecret(record.text, owned.secret) })) };
+    }
     catch (error) { throw new GodotMcpError("invalid_args", error instanceof Error ? error.message : "Invalid output page.", "Use a non-negative safe cursor and a page limit from 1 to 500."); }
   }
 
@@ -320,6 +324,7 @@ function snapshot(owned: OwnedSession): RuntimeSessionSnapshot {
   const capabilities = raw ? Object.freeze({ supportsConfigurationDoneRequest: raw.supportsConfigurationDoneRequest === true, supportsTerminateRequest: raw.supportsTerminateRequest === true, supportsVariablePaging: raw.supportsVariablePaging === true }) : undefined;
   return Object.freeze({ id: owned.id, mode: owned.mode, state: owned.state as RuntimeSessionSnapshot["state"], ...(owned.process ? { pid: owned.process.pid, startedAt: owned.process.startedAt } : {}), ...(owned.bridgeTransport ? { bridgeTransport: owned.bridgeTransport } : {}), ...(capabilities ? { capabilities } : {}) });
 }
+function redactRuntimeSecret(value: string, secret: string): string { return secret.length > 0 ? value.replaceAll(secret, "[redacted]") : value; }
 function invalidSession() { return new GodotMcpError("invalid_args", "Unknown, stale, or unavailable runtime session.", "Pass the active session ID and retry only while that session is running."); }
 function runtimeError(message: string, hint: string) { return new GodotMcpError("godot_error", message, hint); }
 function degradedDap(owned: OwnedSession, status: DapClientStatus) { return new GodotMcpError("not_connected", "Godot debug adapter attachment failed; the process and runtime bridge remain active.", "Use the returned sessionId with runtime bridge, output, or stop tools.", Object.freeze({ sessionId: owned.id, state: "running", pid: owned.process!.pid, ...(owned.bridgeTransport ? { bridgeTransport: owned.bridgeTransport } : {}), ...(status.degradation ? { degradation: status.degradation } : {}) })); }

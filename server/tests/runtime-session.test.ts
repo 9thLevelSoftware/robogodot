@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
+import { resolveConfig } from "../src/config.js";
+import { createRuntimeService } from "../src/index.js";
 
 const processView = (running = true) => ({ childId: "child", pid: 42, startedAt: 100, running, exit: undefined, output: vi.fn().mockReturnValue({ records: [], next: 0, lost: 0, truncated: false }) });
 const options = { godotPath: "godot", projectPath: "game" };
@@ -170,6 +172,24 @@ describe("RuntimeSessionCoordinator", () => {
     const session = await coordinator.integratedLaunch("normal", async () => prepared as any);
     expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ env: expect.objectContaining(localEnvironment), inheritEnv: false }));
     await coordinator.stop(session.id);
+  });
+
+  it("wires the resolved config runtime port through the service bootstrap and ProcessRunner despite a conflicting ambient port", async () => {
+    const previous = process.env.GODOT_RUNTIME_PORT;
+    process.env.GODOT_RUNTIME_PORT = "49999";
+    try {
+      const config = resolveConfig({ GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+      const managed = processView();
+      const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
+      const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "a".repeat(32), userRoot: "/tmp", sessionRoot: "/tmp/a", manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", "/tmp/a/config"] }), cleanup: vi.fn() };
+      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
+      const service = createRuntimeService(config, {} as any, { environment: { GODOT_RUNTIME_PORT: String(config.runtimePort) }, runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
+      const session = await service.launch("normal", {});
+      expect(config.runtimePort).toBe(42001);
+      expect(bootstrap.prepare).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 42001 }));
+      expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ args: ["--runtime-config", "/tmp/a/config"], env: expect.objectContaining({ GODOT_RUNTIME_PORT: "42001" }), inheritEnv: false }));
+      await service.stop(session.id);
+    } finally { if (previous === undefined) delete process.env.GODOT_RUNTIME_PORT; else process.env.GODOT_RUNTIME_PORT = previous; }
   });
 
   it("owns one opaque immutable session and rejects concurrent and stale calls", async () => {

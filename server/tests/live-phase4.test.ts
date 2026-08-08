@@ -18,7 +18,7 @@ let projectPath = sourceProjectPath;
 let isolatedProjectPath: string | undefined;
 let activeEditor: Launched | undefined;
 let activeRawChild: ChildProcess | undefined;
-const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, reconnectMs: 0, marginMs: 5_000 });
+const TEARDOWN_TIMEOUT_MS = liveTimeoutBudget({ attempts: 1, connectMs: 0, terminateMs: 7_000, killMs: 2_000, proofMs: process.platform === "win32" ? 7_000 : 0, reconnectMs: 0, marginMs: 5_000 });
 
 type Launched = { child: ChildProcess; capture: ReturnType<typeof captureBoundedOutput>; port: number };
 

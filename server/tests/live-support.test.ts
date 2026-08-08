@@ -25,6 +25,17 @@ describe("live Godot process support", () => {
     } finally { outside === undefined ? delete process.env.GODOT_RUNTIME_PORT : process.env.GODOT_RUNTIME_PORT = outside; }
   });
 
+  test("keeps a cleanup owner open after a failed close so the same ownership can be retried", async () => {
+    const close = vi.fn().mockRejectedValueOnce(new Error("runtime still alive")).mockResolvedValueOnce(undefined);
+    const owned = await acquireWithCleanup(async owner => {
+      owner.defer(close);
+      return { close: () => owner.close() };
+    });
+    await expect(owned.close()).rejects.toThrow("runtime still alive");
+    await expect(owned.close()).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   test("attempts every MCP close in order and preserves the first error", async () => {
     const calls: string[] = [];
     await expect(closeAllInOrder([
@@ -144,6 +155,24 @@ describe("live Godot process support", () => {
       await expect(readFile(join(isolatedDestinationFile, "addons", "godot_control_mcp"), "utf8")).resolves.toBe("keep destination file");
     } finally {
       await rm(isolatedAddonsFile, { recursive: true, force: true }); await rm(isolatedDestinationFile, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
+    }
+  });
+  test("merges into a regular existing addon directory without touching existing sentinel data", async () => {
+    const sourceParent = await mkdtemp(join(tmpdir(), "phase4-addon-source-"));
+    const sourceAddon = join(sourceParent, "godot_control_mcp");
+    const isolated = await mkdtemp(join(tmpdir(), "phase4-addon-isolated-"));
+    try {
+      await mkdir(join(sourceAddon, "runtime"), { recursive: true });
+      await writeFile(join(sourceAddon, "plugin.cfg"), "[plugin]\nname=source\n");
+      await writeFile(join(sourceAddon, "runtime", "launcher.gd"), "extends Node\n");
+      await mkdir(join(isolated, "addons", "godot_control_mcp"), { recursive: true });
+      await writeFile(join(isolated, "addons", "godot_control_mcp", "outside-sentinel.txt"), "must remain");
+      const result = await installAddonIntoIsolatedProject(sourceAddon, isolated);
+      await expect(readFile(join(result.addonPath, "plugin.cfg"), "utf8")).resolves.toContain("name=source");
+      await expect(readFile(join(result.addonPath, "runtime", "launcher.gd"), "utf8")).resolves.toContain("extends Node");
+      await expect(readFile(join(result.addonPath, "outside-sentinel.txt"), "utf8")).resolves.toBe("must remain");
+    } finally {
+      await rm(isolated, { recursive: true, force: true }); await rm(sourceParent, { recursive: true, force: true });
     }
   });
   test("refuses to remove an isolated root that became a symlink", async () => {
@@ -340,16 +369,26 @@ describe("live Godot process support", () => {
     await expect(terminateProcessTree({
       child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5,
       terminateWindowsProcessTree: async () => { throw new Error("taskkill tree failed"); },
+      verifyWindowsProcessTree: vi.fn(),
     })).rejects.toThrow(/taskkill tree failed/);
     expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  test("proves descendants separately after Windows taskkill", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; pid: number; kill: ReturnType<typeof vi.fn> };
+    child.exitCode = null; child.pid = 9876; child.kill = vi.fn(() => true);
+    const taskkill = vi.fn(async () => { child.exitCode = 0; }); const verify = vi.fn(async () => undefined);
+    await expect(terminateProcessTree({ child: child as any, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: taskkill, verifyWindowsProcessTree: verify, isGroupAlive: () => false })).resolves.toBeUndefined();
+    expect(taskkill).toHaveBeenCalledWith(9876, 5); expect(verify).toHaveBeenCalledWith(9876, 5);
   });
 
   test("accepts an already-exited Windows child only after exact PID absence is proven", async () => {
     const child = new EventEmitter() as EventEmitter & { exitCode: number | null; pid?: number; kill: (signal?: "SIGTERM" | "SIGKILL") => boolean };
     child.exitCode = 0; child.pid = 8767; child.kill = vi.fn(() => true);
     const terminateTree = vi.fn(async () => { throw new Error("must not use broad taskkill fallback"); });
-    await expect(terminateProcessTree({ child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: terminateTree })).resolves.toBeUndefined();
-    expect(terminateTree).not.toHaveBeenCalled();
+    const verifyTree = vi.fn(async () => undefined);
+    await expect(terminateProcessTree({ child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: terminateTree, verifyWindowsProcessTree: verifyTree })).resolves.toBeUndefined();
+    expect(terminateTree).not.toHaveBeenCalled(); expect(verifyTree).toHaveBeenCalledOnce();
   });
 
   test("fails immediately when Godot exits before connecting", async () => {
@@ -367,5 +406,11 @@ describe("live Godot process support", () => {
     const budget = liveTimeoutBudget({ attempts: 3, connectMs: 5_000, terminateMs: 7_000, killMs: 2_000, reconnectMs: 20_000, marginMs: 5_000 });
     expect(budget).toBe(76_000);
     expect(budget).toBe(3 * (5_000 + 7_000 + 2_000) + 20_000 + 7_000 + 2_000 + 5_000);
+  });
+
+  test("adds a distinct Windows taskkill tree-proof phase to every retry and final cleanup", () => {
+    const budget = liveTimeoutBudget({ attempts: 3, connectMs: 5_000, terminateMs: 7_000, killMs: 2_000, proofMs: 7_000, reconnectMs: 20_000, marginMs: 5_000 });
+    expect(budget).toBe(104_000);
+    expect(budget).toBe(3 * (5_000 + 7_000 + 2_000 + 7_000) + 20_000 + 7_000 + 2_000 + 7_000 + 5_000);
   });
 });

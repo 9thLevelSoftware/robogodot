@@ -20,7 +20,7 @@ interface ManagedEditor {
   port: number;
   diagnostics(): string;
 }
-interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ManagedEditor; editorPort: number; runtimePort: number; environment: NodeJS.ProcessEnv }
+interface LiveProject { projectPath: string; isolatedProjectPath: string; editor: ManagedEditor; editorPort: number; runtimePort: number; environment: NodeJS.ProcessEnv; suiteOwned?: true }
 
 const godotPath = process.env.GODOT_PATH;
 const consumerProjectInput = process.env.GODOT_CONSUMER_PROJECT_PATH;
@@ -36,7 +36,7 @@ const LAUNCH_ATTEMPTS = 3;
 const CONNECT_TIMEOUT_MS = 20_000;
 const TERMINATE_TIMEOUT_MS = 7_000;
 const KILL_TIMEOUT_MS = 2_000;
-const PREPARE_TIMEOUT_MS = liveTimeoutBudget({ attempts: LAUNCH_ATTEMPTS, connectMs: CONNECT_TIMEOUT_MS, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, reconnectMs: 0, marginMs: 5_000 });
+const PREPARE_TIMEOUT_MS = liveTimeoutBudget({ attempts: LAUNCH_ATTEMPTS, connectMs: CONNECT_TIMEOUT_MS, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, proofMs: process.platform === "win32" ? TERMINATE_TIMEOUT_MS : 0, reconnectMs: 0, marginMs: 5_000 });
 const EXPECTED_SCENE_TREE_FAILURE = {
   code: "godot_error",
   message: "Runtime bridge returned an invalid response.",
@@ -44,6 +44,22 @@ const EXPECTED_SCENE_TREE_FAILURE = {
 };
 let consumerProject: LiveProject | undefined;
 let fixtureProject: LiveProject | undefined;
+interface SuiteCleanupOwner { close(): Promise<void> }
+const suiteCleanupOwners = new Set<SuiteCleanupOwner>();
+
+function retainSuiteCleanup(close: () => Promise<void>): SuiteCleanupOwner {
+  const owner: SuiteCleanupOwner = { async close() { await close(); suiteCleanupOwners.delete(owner); } };
+  suiteCleanupOwners.add(owner);
+  return owner;
+}
+
+async function closeOutstandingSuiteCleanup(): Promise<void> {
+  let first: unknown;
+  for (const owner of [...suiteCleanupOwners]) {
+    try { await owner.close(); } catch (error) { first ??= error; }
+  }
+  if (first !== undefined) throw first;
+}
 
 function isContainedResPath(value: string): boolean {
   return value.startsWith("res://") && !value.includes("\\") && value.slice(6).split("/").every(part => part !== "" && part !== "." && part !== "..");
@@ -71,6 +87,13 @@ async function prepareLiveProject(sourceProject: string, godotBinary: string): P
   let latestEditor: ManagedEditor | undefined;
   let latestRawChild: ChildProcess | undefined;
   let latestRawCapture: ReturnType<typeof captureBoundedOutput> | undefined;
+  const stagedOwner = retainSuiteCleanup(async () => {
+    if (latestEditor) await cleanupIsolatedProject(isolatedProjectPath, () => terminateEditor(latestEditor!));
+    else if (latestRawChild) {
+      await terminateProcessTree({ child: latestRawChild, pid: latestRawChild.pid, platform: process.platform, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
+      latestRawCapture?.dispose();
+    } else await removeVerifiedIsolatedProject(isolatedProjectPath);
+  });
   try {
     const { projectPath } = await installAddonIntoIsolatedProject(join(repository, "addons", "godot_control_mcp"), isolatedProjectPath);
     const runtimePort = await allocateLoopbackPort();
@@ -108,26 +131,22 @@ async function prepareLiveProject(sourceProject: string, godotBinary: string): P
     });
     editor.bridge.stop();
     const environment = await createMinimalGodotEnvironment(projectPath, token, editor.port, process.env, process.platform, { runtimePort });
-    return { projectPath, isolatedProjectPath: projectPath, editor, editorPort: editor.port, runtimePort, environment };
+    return { projectPath, isolatedProjectPath, editor, editorPort: editor.port, runtimePort, environment, suiteOwned: true };
   } catch (error) {
-    await runCleanupSteps(error, [async () => {
-      if (latestEditor) await cleanupIsolatedProject(isolatedProjectPath, () => terminateEditor(latestEditor!));
-      else if (latestRawChild) {
-        await terminateProcessTree({ child: latestRawChild, pid: latestRawChild.pid, platform: process.platform, terminateMs: TERMINATE_TIMEOUT_MS, killMs: KILL_TIMEOUT_MS, terminateWindowsProcessTree: async (pid, timeoutMs) => terminateWindowsProcessTree(pid, timeoutMs) });
-        latestRawCapture?.dispose();
-      } else await removeVerifiedIsolatedProject(isolatedProjectPath);
-    }]);
+    await runCleanupSteps(error, [() => stagedOwner.close()]);
     throw error;
   }
 }
 
 async function cleanupLiveProject(liveProject: LiveProject | undefined): Promise<void> {
-  if (!liveProject) return;
+  await closeOutstandingSuiteCleanup();
+  if (suiteCleanupOwners.size > 0) throw new Error("Runtime/editor cleanup ownership remains unproven; preserving staged project.");
+  if (!liveProject || liveProject.suiteOwned) return;
   await cleanupIsolatedProject(liveProject.isolatedProjectPath, () => terminateEditor(liveProject.editor));
 }
 
 async function createHarness(liveProject: LiveProject, clientName: string) {
-  return acquireWithCleanup(async owner => {
+  const acquired = await acquireWithCleanup(async owner => {
     const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${liveProject.editorPort}`, token, logger: createLogger("error") });
     owner.defer(async () => { bridge.stop(); });
     bridge.start();
@@ -149,6 +168,36 @@ async function createHarness(liveProject: LiveProject, clientName: string) {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     return { client, close: () => owner.close() };
   });
+  const suiteOwner = retainSuiteCleanup(acquired.close);
+  return { client: acquired.client, close: () => suiteOwner.close() };
+}
+
+function retainRuntimeCleanup(h: { client: Client; close: () => Promise<void> }, session: () => string | undefined, pid: () => number | undefined): SuiteCleanupOwner {
+  const steps = [
+    async () => { const id = session(); if (id) await call(h.client, "godot_stop_project", { sessionId: id }); },
+    async () => { await h.close(); },
+    async () => { const value = pid(); if (value) await waitForPidExit(value, 7_000); },
+  ];
+  const entries = steps.map(run => ({ run, done: false }));
+  let closed = false; let closing: Promise<void> | undefined;
+  const owner: SuiteCleanupOwner = {
+    async close() {
+      if (closed) return;
+      if (closing) return closing;
+      closing = (async () => {
+        let first: unknown;
+        for (const entry of entries) {
+          if (entry.done) continue;
+          try { await entry.run(); entry.done = true; } catch (error) { first ??= error; }
+        }
+        if (first !== undefined) throw first;
+        closed = true; suiteCleanupOwners.delete(owner);
+      })();
+      try { await closing; } finally { closing = undefined; }
+    },
+  };
+  suiteCleanupOwners.add(owner);
+  return owner;
 }
 
 async function call<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
@@ -199,6 +248,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
     const h = await createHarness(consumerProject!, "runtime-consumer-live");
     let sessionId: string | undefined;
     let pid: number | undefined;
+    const ownership = retainRuntimeCleanup(h, () => sessionId, () => pid);
     let primary: unknown;
     try {
       const launch = await call<LaunchResult>(h.client, "godot_run_project", { scene: consumerScene });
@@ -210,11 +260,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
       primary = error;
       throw error;
     } finally {
-      await runCleanupSteps(primary, [
-        async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); },
-        () => h.close(),
-        async () => { if (pid) await waitForPidExit(pid, 7_000); },
-      ]);
+      await runCleanupSteps(primary, [() => ownership.close()]);
     }
   }, 45_000);
 
@@ -222,6 +268,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
     const h = await createHarness(consumerProject!, "runtime-consumer-live");
     let sessionId: string | undefined;
     let pid: number | undefined;
+    const ownership = retainRuntimeCleanup(h, () => sessionId, () => pid);
     let primary: unknown;
     try {
       const launch = await call<LaunchResult>(h.client, "godot_run_project", { scene: consumerScene });
@@ -234,11 +281,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
       primary = error;
       throw error;
     } finally {
-      await runCleanupSteps(primary, [
-        async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); },
-        () => h.close(),
-        async () => { if (pid) await waitForPidExit(pid, 7_000); },
-      ]);
+      await runCleanupSteps(primary, [() => ownership.close()]);
     }
   }, 45_000);
   // Task 5 will turn this known-failure regression into a normal successful full-contract assertion.
@@ -255,6 +298,7 @@ fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
     const h = await createHarness(fixtureProject!, "runtime-phase5-3d-live");
     let sessionId: string | undefined;
     let pid: number | undefined;
+    const ownership = retainRuntimeCleanup(h, () => sessionId, () => pid);
     let primary: unknown;
     try {
       const launch = await call<LaunchResult>(h.client, "godot_run_project", { scene: "res://main.tscn" });
@@ -267,11 +311,7 @@ fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
       primary = error;
       throw error;
     } finally {
-      await runCleanupSteps(primary, [
-        async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); },
-        () => h.close(),
-        async () => { if (pid) await waitForPidExit(pid, 7_000); },
-      ]);
+      await runCleanupSteps(primary, [() => ownership.close()]);
     }
   }, 45_000);
 });

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { spawn as nodeSpawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { ProcessRunner } from "../src/runtime/process.js";
 
@@ -93,6 +94,63 @@ describe("ProcessRunner", () => {
     expect(owned.kill).toHaveBeenCalledOnce(); expect(owned.kill).toHaveBeenCalledWith("SIGTERM"); expect(terminateTree).not.toHaveBeenCalled();
   });
 
+  it("proves a real POSIX descendant before accepting a graceful leader exit", async () => {
+    if (process.platform === "win32") return;
+    const descendant = "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 50)); setInterval(() => {}, 1000);";
+    const leader = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' }); process.stdout.write('ready\\n'); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);`;
+    let childProcess: ReturnType<typeof nodeSpawn> | undefined; const ready = deferred<void>();
+    const spawn = vi.fn((_command: string, _args: string[], spawnOptions: any) => { childProcess = nodeSpawn(process.execPath, ["-e", leader], spawnOptions); childProcess.stdout?.on("data", chunk => { if (String(chunk).includes("ready")) ready.resolve(); }); return childProcess as any; });
+    const runner = new ProcessRunner({ spawn: spawn as any, validate: vi.fn().mockResolvedValue(undefined) });
+    const launch = runner.start({ godotPath: process.execPath, projectPath: process.cwd() });
+    const managed = await launch;
+    await ready.promise;
+    try {
+      const result = await runner.stop(managed.childId);
+      expect(result).toMatchObject({ graceful: false, forced: true });
+      expect(childProcess?.exitCode).not.toBeNull();
+    } finally { if (childProcess?.exitCode === null) childProcess.kill("SIGKILL"); }
+  });
+
+  it("does not accept a graceful leader exit while the owned process tree is still alive", async () => {
+    const verifyTree = vi.fn().mockRejectedValueOnce(new Error("descendant survived")).mockResolvedValueOnce(undefined);
+    const value = await started(fixture({ verifyTree }));
+    value.owned.kill.mockImplementation(() => {
+      value.owned.exitCode = 0;
+      queueMicrotask(() => { value.owned.emit("exit", 0, "SIGTERM"); value.owned.stdout.emit("close"); value.owned.stderr.emit("close"); });
+      return true;
+    });
+    await expect(value.runner.stop(value.managed.childId)).resolves.toMatchObject({ graceful: false, forced: true });
+    expect(verifyTree).toHaveBeenCalledTimes(2);
+    expect(value.terminateTree).toHaveBeenCalledOnce();
+  });
+
+  it("retains ownership after failed tree proof and retries escalation only after proof", async () => {
+    vi.useFakeTimers();
+    const verifyTree = vi.fn().mockRejectedValueOnce(new Error("descendant survived")).mockRejectedValueOnce(new Error("tree proof still unavailable")).mockResolvedValueOnce(undefined);
+    const terminateTree = vi.fn().mockRejectedValueOnce(new Error("force unavailable")).mockResolvedValueOnce(undefined);
+    const value = await started(fixture({ verifyTree, terminateTree }));
+    value.owned.kill.mockImplementation(() => { value.owned.exitCode = 0; queueMicrotask(() => { value.owned.emit("exit", 0, "SIGTERM"); value.owned.stdout.emit("close"); value.owned.stderr.emit("close"); }); return true; });
+    const first = value.runner.stop(value.managed.childId); await vi.advanceTimersByTimeAsync(5_000); await expect(first).rejects.toThrow(/tree cleanup remained unproven|force unavailable/);
+    const retry = value.runner.stop(value.managed.childId); await vi.advanceTimersByTimeAsync(5_000); await expect(retry).resolves.toMatchObject({ forced: true });
+    expect(terminateTree).toHaveBeenCalledTimes(2); vi.useRealTimers();
+  });
+
+  it("gives the force helper one absolute budget for both POSIX termination phases", async () => {
+    vi.useFakeTimers();
+    try {
+      const terminateTree = vi.fn().mockImplementation(async (exact) => {
+        await new Promise<void>(resolve => setTimeout(resolve, 12_000));
+        exact.exitCode = 137; exact.emit("exit", null, "SIGKILL"); exact.stdout.emit("close"); exact.stderr.emit("close");
+      });
+      const value = await started(fixture({ terminateTree, verifyTree: vi.fn().mockResolvedValue(undefined) }));
+      const stopping = value.runner.stop(value.managed.childId);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(terminateTree).toHaveBeenCalledWith(value.owned, expect.any(Number));
+      await vi.advanceTimersByTimeAsync(12_000);
+      await expect(stopping).resolves.toMatchObject({ graceful: false, forced: true });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("forces only the exact child after the graceful deadline", async () => {
     vi.useFakeTimers(); const value = await started(); const stopping = value.runner.stop(value.managed.childId);
     await vi.advanceTimersByTimeAsync(5_000); expect(value.terminateTree).toHaveBeenCalledWith(value.owned, 7_000);
@@ -110,7 +168,7 @@ describe("ProcessRunner", () => {
 
   it("bounds force-helper stalls, preserves helper errors, and cleans listeners", async () => {
     vi.useFakeTimers(); const force = deferred(); const value = await started(fixture({ terminateTree: vi.fn().mockReturnValue(force.promise) }));
-    const stopping = value.runner.stop(value.managed.childId); const stalledRejection = expect(stopping).rejects.toThrow(/force termination.*7 seconds/i); await vi.advanceTimersByTimeAsync(12_000);
+    const stopping = value.runner.stop(value.managed.childId); const stalledRejection = expect(stopping).rejects.toThrow(/force termination.*owned process tree/i); await vi.advanceTimersByTimeAsync(20_000);
     await stalledRejection;
     expect(value.owned.listenerCount("error")).toBe(1); expect(value.owned.listenerCount("exit")).toBe(1);
     expect(value.owned.stdout.listenerCount("data")).toBe(1); expect(value.owned.stderr.listenerCount("data")).toBe(1); vi.useRealTimers();

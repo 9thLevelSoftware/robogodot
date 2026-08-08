@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { OutputRing, type OutputPage } from "./output-ring.js";
 import { PROCESS_FORCE_STOP_MS, PROCESS_GRACEFUL_STOP_MS, PROCESS_OUTPUT_DRAIN_MS, PROCESS_START_TIMEOUT_MS } from "./limits.js";
+const TREE_PROOF_RESERVE_MS = 1_000;
 
 type RuntimeChild = Pick<ChildProcess, "pid" | "stdout" | "stderr" | "on" | "once" | "off" | "kill" | "exitCode" | "signalCode">;
 type SpawnOptions = { cwd: string; env: NodeJS.ProcessEnv; shell: false; windowsHide: true; detached: boolean; stdio: ["ignore", "pipe", "pipe"] };
@@ -31,6 +32,7 @@ export interface StopResult { childId: string; alreadyStopped: boolean; graceful
 export interface ProcessRunnerDependencies {
   spawn?: (command: string, args: string[], options: SpawnOptions) => RuntimeChild;
   terminateTree?: (child: RuntimeChild, timeoutMs: number) => Promise<void>;
+  verifyTree?: (child: RuntimeChild, timeoutMs: number) => Promise<void>;
   validate?: (options: ProcessStartOptions) => Promise<void>;
   now?: () => number;
   setTimer?: typeof setTimeout;
@@ -40,7 +42,7 @@ export interface ProcessRunnerDependencies {
 
 interface Owned {
   childId: string; child: RuntimeChild; pid: number | undefined; startedAt: number; ring: OutputRing;
-  running: boolean; exit?: ProcessExit; detachAll: () => void; beginDrain: () => void; exited: Promise<void>; resolveExited: () => void;
+  running: boolean; treeProven: boolean; exit?: ProcessExit; detachAll: () => void; beginDrain: () => void; exited: Promise<void>; resolveExited: () => void;
   drained: Promise<void>; resolveDrained: () => void;
   stopping: Promise<StopResult> | undefined;
 }
@@ -55,6 +57,7 @@ export class ProcessRunner {
     this.deps = {
       spawn: dependencies.spawn ?? ((command, args, options) => nodeSpawn(command, args, options)),
       terminateTree: dependencies.terminateTree ?? terminateTree,
+      verifyTree: dependencies.verifyTree ?? verifyTreeTermination,
       validate: dependencies.validate ?? validate,
       now: dependencies.now ?? Date.now,
       setTimer: dependencies.setTimer ?? setTimeout,
@@ -64,11 +67,12 @@ export class ProcessRunner {
   }
 
   async start(options: ProcessStartOptions): Promise<ManagedProcess> {
-    if (this.starting || this.current?.running) throw new Error("A managed process is already starting or running.");
+    if (this.starting) throw new Error("A managed process is already starting, running, or awaiting process-tree cleanup.");
     this.starting = true;
     try {
+      for (const owned of this.owned.values()) if (!owned.running && !owned.treeProven) await this.proveTree(owned, PROCESS_FORCE_STOP_MS);
       await this.deps.validate(options);
-      if (this.current?.running) throw new Error("A managed process is already running.");
+      if ([...this.owned.values()].some(owned => owned.running || !owned.treeProven)) throw new Error("A managed process is already running or awaiting process-tree cleanup.");
       const argv = ["--path", options.projectPath, ...(options.scene ? [options.scene] : []), ...(options.args ?? [])];
       const environment = options.inheritEnv === false ? { ...(options.env ?? {}) } : { ...process.env, ...options.env };
       const child = this.deps.spawn(options.godotPath, argv, {
@@ -89,7 +93,7 @@ export class ProcessRunner {
       }
       try { await this.waitForSpawn(owned); }
       catch (error) {
-        if (owned.running) {
+        if (!owned.treeProven) {
           try { await this.cleanupFailedStart(owned); }
           catch (cleanupError) {
             throw new AggregateError([error, cleanupError], `${errorMessage(error)} Cleanup failed: ${errorMessage(cleanupError)}`);
@@ -103,7 +107,7 @@ export class ProcessRunner {
 
   stop(childId: string): Promise<StopResult> {
     const owned = this.owned.get(childId);
-    if (!owned || !owned.running) {
+    if (!owned || (!owned.running && owned.treeProven)) {
       return owned ? owned.drained.then(() => ({ childId, alreadyStopped: true, graceful: false, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) })) : Promise.resolve({ childId, alreadyStopped: true, graceful: false, forced: false });
     }
     if (!owned.stopping) {
@@ -119,19 +123,22 @@ export class ProcessRunner {
   }
 
   private install(child: RuntimeChild, childId: string, pid: number | undefined, startedAt: number, secrets: readonly (string | undefined)[] = []): Owned {
-    const ring = new OutputRing({ secrets: secrets.filter((value): value is string => typeof value === "string") });
+    const redactionSecrets = secrets.filter((value): value is string => typeof value === "string" && value.length > 0);
+    const redact = (value: string) => redactionSecrets.reduce((result, secret) => result.replaceAll(secret, "[redacted]"), value);
+    const ring = new OutputRing({ secrets: redactionSecrets });
     let resolveExited!: () => void; let resolveDrained!: () => void;
     const exited = new Promise<void>((resolve) => { resolveExited = resolve; });
     const drained = new Promise<void>((resolve) => { resolveDrained = resolve; });
-    const owned: Owned = { childId, child, pid, startedAt, ring, running: true, detachAll: () => {}, beginDrain: () => {}, exited, resolveExited, drained, resolveDrained, stopping: undefined };
+    const owned: Owned = { childId, child, pid, startedAt, ring, running: true, treeProven: false, detachAll: () => {}, beginDrain: () => {}, exited, resolveExited, drained, resolveDrained, stopping: undefined };
     const finalized: Record<"stdout" | "stderr", boolean> = { stdout: child.stdout === null, stderr: child.stderr === null };
     const closed: Record<"stdout" | "stderr", boolean> = { stdout: child.stdout === null, stderr: child.stderr === null };
     let drainTimer: ReturnType<typeof setTimeout> | undefined; let drainedDone = false;
     const onStdout = (chunk: unknown) => ring.append("stdout", toBytes(chunk), this.deps.now());
     const onStderr = (chunk: unknown) => ring.append("stderr", toBytes(chunk), this.deps.now());
     const onError = (error: Error) => {
-      ring.append("stderr", Buffer.from(error.message), this.deps.now());
-      if (!owned.exit) owned.exit = { code: null, signal: null, at: this.deps.now(), error: error.message };
+      const message = redact(error.message);
+      ring.append("stderr", Buffer.from(message), this.deps.now());
+      if (!owned.exit) owned.exit = { code: null, signal: null, at: this.deps.now(), error: message };
     };
     const finishStream = (stream: "stdout" | "stderr") => {
       if (finalized[stream]) return; finalized[stream] = true; ring.finish(stream, this.deps.now());
@@ -146,7 +153,7 @@ export class ProcessRunner {
     const onStdoutEnd = () => finishStream("stdout"); const onStderrEnd = () => finishStream("stderr");
     const onStdoutClose = () => closeStream("stdout"); const onStderrClose = () => closeStream("stderr");
     const settleDrain = () => {
-      if (drainedDone || owned.running || !closed.stdout || !closed.stderr) return;
+      if (drainedDone || owned.running || !owned.treeProven || !closed.stdout || !closed.stderr) return;
       drainedDone = true; if (drainTimer) this.deps.clearTimer(drainTimer); detachChild(); owned.resolveDrained(); this.owned.delete(childId);
     };
     const detachChild = () => { child.off("error", onError); child.off("exit", onExit); };
@@ -188,32 +195,66 @@ export class ProcessRunner {
   }
 
   private async performStop(owned: Owned): Promise<StopResult> {
-    if (!owned.running) { await owned.drained; return { childId: owned.childId, alreadyStopped: true, graceful: false, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) }; }
+    const deadline = Date.now() + PROCESS_GRACEFUL_STOP_MS + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
+    if (!owned.running) {
+      try {
+        await this.proveTree(owned, remaining(deadline));
+        await owned.drained;
+        return { childId: owned.childId, alreadyStopped: true, graceful: false, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) };
+      } catch (proofError) {
+        const retryDeadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
+        try {
+          await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(retryDeadline), "Force termination timed out before the owned process tree was proven gone.");
+          await this.proveTree(owned, remaining(retryDeadline));
+          await owned.drained;
+          return { childId: owned.childId, alreadyStopped: false, graceful: false, forced: true, ...(owned.exit ? { exit: owned.exit } : {}) };
+        } catch (cleanupError) { throw new AggregateError([proofError, cleanupError], "Process-tree cleanup remained unproven after leader exit."); }
+      }
+    }
     let forced = false;
     try {
       owned.child.kill("SIGTERM");
-      if (await this.waitExit(owned, PROCESS_GRACEFUL_STOP_MS)) { await owned.drained; return { childId: owned.childId, alreadyStopped: false, graceful: true, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) }; }
-      if (!owned.running) { await owned.drained; return { childId: owned.childId, alreadyStopped: false, graceful: true, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) }; }
+      if (await this.waitExit(owned, PROCESS_GRACEFUL_STOP_MS)) {
+        try {
+          await this.proveTree(owned, remaining(deadline));
+          await owned.drained;
+          return { childId: owned.childId, alreadyStopped: false, graceful: true, forced: false, ...(owned.exit ? { exit: owned.exit } : {}) };
+        } catch { forced = true; }
+      }
       forced = true;
-      await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), PROCESS_FORCE_STOP_MS, "Force termination timed out after 7 seconds.");
-      if (!await this.waitExit(owned, PROCESS_FORCE_STOP_MS)) throw new Error("Force termination completed but exact-child exit was not confirmed within 7 seconds.");
+      const forceBudget = remaining(deadline);
+      if (forceBudget <= 0) throw new Error("Process-tree termination deadline expired before escalation.");
+      await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), forceBudget, "Force termination timed out before the owned process tree was proven gone.");
+      const exitBudget = remaining(deadline);
+      if (owned.running && !await this.waitExit(owned, exitBudget)) throw new Error("Force termination completed but exact-child exit was not confirmed before the process-tree deadline.");
+      await this.proveTree(owned, remaining(deadline));
       await owned.drained;
       return { childId: owned.childId, alreadyStopped: false, graceful: false, forced, ...(owned.exit ? { exit: owned.exit } : {}) };
-    } finally { /* exit and drain listeners remain until confirmed completion */ }
+    } finally { /* exit, tree proof, and drain listeners remain until confirmed completion */ }
   }
 
   private async cleanupFailedStart(owned: Owned): Promise<void> {
-    owned.child.kill("SIGTERM");
-    if (!owned.running) { await owned.drained; return; }
-    if (owned.pid === undefined) throw new Error("Startup cleanup cannot force a child without a PID.");
-    await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), PROCESS_FORCE_STOP_MS, "Startup cleanup timed out after 7 seconds.");
-    if (!await this.waitExit(owned, PROCESS_FORCE_STOP_MS)) throw new Error("Startup cleanup completed but exact-child exit was not confirmed within 7 seconds.");
+    const deadline = Date.now() + (2 * PROCESS_FORCE_STOP_MS) + TREE_PROOF_RESERVE_MS;
+    try { owned.child.kill("SIGTERM"); } catch { /* best effort */ }
+    if (owned.running) {
+      await this.withDeadline(this.deps.terminateTree(owned.child, PROCESS_FORCE_STOP_MS), remaining(deadline), "Startup process-tree cleanup timed out before proof.");
+      if (owned.running && !await this.waitExit(owned, remaining(deadline))) throw new Error("Startup cleanup completed but exact-child exit was not confirmed before the process-tree deadline.");
+    }
+    await this.proveTree(owned, remaining(deadline));
     await owned.drained;
+  }
+
+  private async proveTree(owned: Owned, timeoutMs: number): Promise<void> {
+    if (owned.treeProven) return;
+    if (timeoutMs <= 0) throw new Error("Process-tree termination deadline expired before proof.");
+    await this.withDeadline(this.deps.verifyTree(owned.child, timeoutMs), timeoutMs, "Process-tree termination proof timed out.");
+    owned.treeProven = true;
+    owned.beginDrain();
   }
 
   private async cleanupInvalidChild(owned: Owned): Promise<void> {
     try { owned.child.kill("SIGTERM"); } catch { /* best effort for malformed spawn result */ }
-    owned.running = false; if (this.current === owned) this.current = undefined; owned.resolveExited(); owned.beginDrain(); await owned.drained;
+    owned.running = false; owned.treeProven = true; if (this.current === owned) this.current = undefined; owned.resolveExited(); owned.beginDrain(); await owned.drained;
   }
 
   private waitExit(owned: Owned, milliseconds: number): Promise<boolean> {
@@ -235,6 +276,14 @@ export class ProcessRunner {
       output: (since: number, limit: number) => owned.ring.read(since, limit),
     });
   }
+}
+
+function remaining(deadline: number): number { return Math.max(0, deadline - Date.now()); }
+
+async function verifyTreeTermination(child: RuntimeChild, _timeoutMs: number): Promise<void> {
+  if (child.pid === undefined) throw new Error("Cannot prove a process tree without a PID.");
+  if (process.platform === "win32") throw new Error("Windows process-tree termination proof is unavailable.");
+  if (isProcessGroupAlive(child.pid)) throw new Error(`POSIX process tree ${child.pid} remains alive after leader exit.`);
 }
 
 async function validate(options: ProcessStartOptions): Promise<void> {
