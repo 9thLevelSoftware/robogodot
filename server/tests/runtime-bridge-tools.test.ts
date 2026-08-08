@@ -100,7 +100,7 @@ describe("public runtime bridge tools", () => {
       expect((result.structuredContent as any).sha256).toMatch(/^[a-f0-9]{64}$/);
       const stale = await h.client.callTool({ name: "godot_runtime_scene_tree", arguments: { sessionId: "b".repeat(32) } }); expect(stale.isError).toBe(true); expect(JSON.parse((stale.content as any)[0].text).code).toBe("invalid_args");
     } finally { await h.dispose(); await rm(root, { recursive: true, force: true }); }
-    expect(h.bridge.close.mock.invocationCallOrder[0]).toBeLessThan(h.runner.stop.mock.invocationCallOrder[0]!);
+    expect(h.runner.stop.mock.invocationCallOrder[0]).toBeLessThan(h.bridge.close.mock.invocationCallOrder[0]!);
   });
 
   it("declares coordinator-backed node/depth truncation and every property omission", async () => {

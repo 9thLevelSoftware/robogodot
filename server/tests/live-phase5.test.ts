@@ -38,6 +38,7 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     });
     await mkdir(join(projectPath, "addons"), { recursive: true });
     await cp(join(repository, "addons", "godot_control_mcp"), join(projectPath, "addons", "godot_control_mcp"), { recursive: true });
+    await cp(join(repository, "server", "tests", "fixtures", "godot_project", "phase5_3d"), join(projectPath, "phase5_3d"), { recursive: true });
     [editorPort, runtimePort, dapPort, remoteDebugPort] = await Promise.all([allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort(), allocateLoopbackPort()]);
     childEnvironment = await createMinimalGodotEnvironment(projectPath, token, editorPort, process.env, process.platform, { runtimePort });
     editor = spawn(godotPath!, ["--editor", "--headless", "--path", projectPath, "--dap-port", String(dapPort), "--debug-server", `tcp://127.0.0.1:${remoteDebugPort}`], { env: childEnvironment, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
@@ -86,12 +87,12 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
   test("normal run proves output, tree, property, input, screenshot, and exact cleanup", async () => {
     const h = await harness(); let sessionId: string | undefined, pid: number | undefined, artifactRoot: string | undefined, primary: unknown;
     try {
-      const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
-      await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 10_000 }).toContain("PHASE5_READY");
-      expect(JSON.stringify(await call(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 }))).toContain("RuntimeTarget");
-      expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector2", x: 0, y: 0 } } });
-      await call(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_jump", mode: "press_release", holdMs: 100 });
-      await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_JUMP:1:42");
+      const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
+      await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 10_000 }).toContain("PHASE5_3D_READY");
+      expect(JSON.stringify(await call(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 }))).toContain("RuntimeFixture3D");
+      expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });
+      await call(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdMs: 100 });
+      await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
       const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png" }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
       await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot)).rejects.toMatchObject({ code: "ENOENT" });
     } catch (error) { primary = error; if (error instanceof Error) { if (sessionId) try { error.message += `\nruntime: ${JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 }))}`; } catch { /* preserve primary failure */ } error.message += `\n${capture?.diagnostics()}`; } throw error; } finally { await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]); }

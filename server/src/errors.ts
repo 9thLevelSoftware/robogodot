@@ -23,6 +23,26 @@ export class GodotMcpError extends Error {
   }
 }
 
+export function redactSecrets(value: string, secrets: readonly string[]): string {
+  return secrets.filter(secret => secret.length > 0).reduce((result, secret) => result.replaceAll(secret, "[redacted]"), value);
+}
+
+export function redactRuntimeError(error: unknown, secrets: readonly string[]): Error {
+  const message = redactSecrets(error instanceof Error ? error.message : String(error), secrets);
+  if (error instanceof GodotMcpError) return new GodotMcpError(error.code, message, redactSecrets(error.hint, secrets), redactRuntimeValue(error.data, secrets));
+  const result = new Error(message); if (error instanceof Error) result.name = error.name; return result;
+}
+
+function redactRuntimeValue(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (value === undefined || value === null || depth > 8) return value;
+  if (typeof value === "string") return redactSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map(item => redactRuntimeValue(item, secrets, depth + 1));
+  if (typeof value !== "object") return value;
+  const output: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) output[key] = redactRuntimeValue(item, secrets, depth + 1);
+  return output;
+}
+
 export function toToolError(error: unknown) {
   const payload: ToolErrorPayload = error instanceof GodotMcpError
     ? { code: error.code, message: error.message, hint: error.hint }

@@ -13,6 +13,10 @@ phase5_jump={
 "deadzone": 0.5,
 "events": [Object(InputEventKey,"physical_keycode":32,"unicode":32)]
 }
+phase5_3d_jump={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":32,"unicode":32)]
+}
 
 [editor_plugins]
 enabled=PackedStringArray("res://addons/godot_control_mcp/plugin.cfg")

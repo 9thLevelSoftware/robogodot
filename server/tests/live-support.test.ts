@@ -244,6 +244,28 @@ describe("live Godot process support", () => {
       if (isolated) await removeVerifiedIsolatedProject(isolated); await rm(source, { recursive: true, force: true });
     }
   });
+
+  test("retains the same staging capability when the parent cannot be removed and retries it", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-cleanup-rmdir-source-"));
+    let isolated: string | undefined;
+    try {
+      await writeFile(join(source, "sentinel"), "must survive");
+      isolated = await createIsolatedGodotProject(source);
+      const staging = join(isolated, "..");
+      const blocker = join(staging, "unrelated-stage-entry");
+      await writeFile(blocker, "keep until retry");
+
+      await expect(removeVerifiedIsolatedProject(isolated)).rejects.toThrow(/staging|empty|cleanup/i);
+      await expect(readFile(blocker, "utf8")).resolves.toBe("keep until retry");
+      await rm(blocker, { force: true });
+      await expect(removeVerifiedIsolatedProject(isolated)).resolves.toBeUndefined();
+      await expect(readFile(join(staging, "project", "sentinel"), "utf8")).rejects.toThrow();
+    } finally {
+      if (isolated) await removeVerifiedIsolatedProject(isolated).catch(() => undefined);
+      await rm(source, { recursive: true, force: true });
+    }
+  });
+
   test("attempts every cleanup step and preserves the primary failure", async () => {
     const primary = new Error("assertion failed"); const calls: number[] = [];
     await runCleanupSteps(primary, [async () => { calls.push(1); throw new Error("restore failed"); }, async () => { calls.push(2); throw new Error("close failed"); }, async () => { calls.push(3); }]);
@@ -419,6 +441,14 @@ describe("live Godot process support", () => {
     const verifyTree = vi.fn(async () => undefined);
     await expect(terminateProcessTree({ child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: terminateTree, verifyWindowsProcessTree: verifyTree })).resolves.toBeUndefined();
     expect(terminateTree).not.toHaveBeenCalled(); expect(verifyTree).toHaveBeenCalledOnce();
+  });
+
+  test("fails closed for a missing-PID child that already has an exit code", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; kill: ReturnType<typeof vi.fn> };
+    child.exitCode = 0;
+    child.kill = vi.fn(() => true);
+    await expect(terminateProcessTree({ child, platform: "darwin", terminateMs: 5, killMs: 5 })).rejects.toThrow(/PID|process tree|proof/i);
+    expect(child.kill).not.toHaveBeenCalled();
   });
 
   test("default Windows proof tracks owned descendant identities instead of only leader disappearance", async () => {

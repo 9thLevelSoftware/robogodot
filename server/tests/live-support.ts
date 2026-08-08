@@ -208,10 +208,14 @@ async function verifyCapabilityBoundProject(isolatedProjectPath: string): Promis
   const projectStat = await lstat(projectPath);
   assertDirectory(projectPath, projectStat, "Resolved isolated project root");
   if (projectPath !== capability.project.canonical || projectStat.dev !== capability.project.dev || projectStat.ino !== capability.project.ino) throw new Error("Isolated project root identity changed; cleanup denied.");
+  await verifyCapabilityBoundStaging(capability);
+  return { projectPath, capability };
+}
+
+async function verifyCapabilityBoundStaging(capability: IsolationCapability): Promise<void> {
   const stagingStat = await lstat(capability.staging.canonical);
   assertDirectory(capability.staging.canonical, stagingStat, "Private isolated staging parent");
   if (await realpath(capability.staging.canonical) !== capability.staging.canonical || stagingStat.dev !== capability.staging.dev || stagingStat.ino !== capability.staging.ino || relative(capability.staging.canonical, capability.project.canonical) !== "project") throw new Error("Isolated staging identity or containment changed; cleanup denied.");
-  return { projectPath, capability };
 }
 
 export async function removeVerifiedIsolatedProject(isolatedProjectPath: string): Promise<void> {
@@ -219,13 +223,16 @@ export async function removeVerifiedIsolatedProject(isolatedProjectPath: string)
   const capability = isolationCapabilities.get(isolatedProjectPath);
   if (!entry) {
     if (!capability) throw new Error("Isolated project root lacks a capability-bound staging record; raw staging paths are not removable.");
-    throw new Error("Isolated project root is missing; cleanup identity cannot be verified.");
+    await verifyCapabilityBoundStaging(capability);
+  } else {
+    const verified = await verifyCapabilityBoundProject(isolatedProjectPath);
+    await rm(verified.projectPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
   }
-  const verified = await verifyCapabilityBoundProject(isolatedProjectPath);
-  await rm(verified.projectPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
-  try {
-    if ((await readdir(verified.capability.staging.canonical)).length === 0) await rmdir(verified.capability.staging.canonical);
-  } finally { isolationCapabilities.delete(isolatedProjectPath); }
+  if (!capability) throw new Error("Isolated project root lacks a capability-bound staging record; raw staging paths are not removable.");
+  await verifyCapabilityBoundStaging(capability);
+  if ((await readdir(capability.staging.canonical)).length !== 0) throw new Error("Private isolated staging parent is not empty; cleanup remains owned for retry.");
+  await rmdir(capability.staging.canonical);
+  isolationCapabilities.delete(isolatedProjectPath);
 }
 
 async function ensurePrivateDirectory(projectPath: string, name: string): Promise<string> {
@@ -385,7 +392,7 @@ export async function terminateProcessTree(options: {
   const platform = options.platform ?? process.platform;
   const pid = options.pid;
   if (pid === undefined) {
-    if (options.child.exitCode !== null) return;
+    if (options.child.exitCode !== null) throw new Error("Cannot prove a process tree without a PID.");
     options.child.kill("SIGTERM");
     try { await waitForProcessExit(options.child, options.terminateMs); }
     catch (terminationError) {

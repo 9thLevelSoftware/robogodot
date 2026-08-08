@@ -1,6 +1,7 @@
 import { link, lstat, open, readdir, realpath, rmdir, unlink } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { redactRuntimeError } from "../errors.js";
 
 const MANIFEST_VERSION = 1;
 const LAUNCHER_RESOURCE = "res://addons/godot_control_mcp/runtime/runtime_launcher.gd";
@@ -37,6 +38,11 @@ export class RuntimeBootstrap {
 
   async prepare(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
     validateRequest(options);
+    try { return await this.prepareValidated(options); }
+    catch (error) { throw redactRuntimeError(error, [options.token]); }
+  }
+
+  private async prepareValidated(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
     const raw = await this.bridge.call<unknown>("runtime.prepare", { ...options }, { timeoutMs: 15_000, maxRequestBytes: 32_768 });
     try {
       const response = parseResponse(raw);

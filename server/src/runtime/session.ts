@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, open, realpath } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { GodotMcpError } from "../errors.js";
+import { GodotMcpError, redactRuntimeError } from "../errors.js";
 import type { ManagedProcess, ProcessStartOptions, ProcessRunner, StopResult } from "./process.js";
 import type { OutputPage } from "./output-ring.js";
 import { DapClient, type DapAttachOptions, type DapBreakpointGroup, type DapClientStatus, type DapReference } from "./dap-client.js";
@@ -199,15 +199,15 @@ export class RuntimeSessionCoordinator {
       return snapshot(owned);
     } catch (error) {
       owned.state = "failed";
-      const failures: unknown[] = [error]; let processConfirmed = true;
-      if (await cleanup(owned.dap, failures)) owned.dap = undefined;
-      if (await cleanup(owned.bridge, failures)) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
-      if (await cleanup(owned.prepared, failures)) owned.prepared = undefined;
-      try { await this.runner.stopCurrent(); } catch (cleanupError) { failures.push(cleanupError); processConfirmed = false; }
-      owned.secret = "";
+      const failures: unknown[] = [redactRuntimeError(error, [owned.secret])]; let processConfirmed = owned.process === undefined;
+      try { if (owned.process) await this.runner.stop(owned.process.childId); else await this.runner.stopCurrent(); processConfirmed = true; }
+      catch (cleanupError) { failures.push(redactRuntimeError(cleanupError, [owned.secret])); processConfirmed = false; }
+      if (await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]))) owned.dap = undefined;
+      if (await cleanup(owned.bridge, failures, value => redactRuntimeError(value, [owned.secret]))) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
+      if (processConfirmed && await cleanup(owned.prepared, failures, value => redactRuntimeError(value, [owned.secret]))) owned.prepared = undefined;
       if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) this.clear(owned);
-      if (failures.length > 1) throw new AggregateError(failures, error instanceof Error ? error.message : "Runtime launch failed.");
-      throw error;
+      if (failures.length > 1) throw new AggregateError(failures, failures[0] instanceof Error ? failures[0].message : "Runtime launch failed.");
+      throw failures[0];
     }
   }
 
@@ -252,10 +252,11 @@ export class RuntimeSessionCoordinator {
       }
       return snapshot(owned);
     } catch (error) {
-      if (owned.lateCleanupPending) { owned.state = "failed"; throw error; }
-      if (owned.state === "running" && owned.process?.running && owned.bridge && owned.dap?.status.state === "degraded") throw error;
-      if (this.owned === owned && owned.state !== "failed") { try { await this.stop(owned.id); } catch (cleanupError) { throw new AggregateError([error, cleanupError], error instanceof Error ? error.message : "Runtime launch failed."); } }
-      throw error;
+      const safeError = redactRuntimeError(error, [owned.secret]);
+      if (owned.lateCleanupPending) { owned.state = "failed"; throw safeError; }
+      if (owned.state === "running" && owned.process?.running && owned.bridge && owned.dap?.status.state === "degraded") throw safeError;
+      if (this.owned === owned && owned.state !== "failed") { try { await this.stop(owned.id); } catch (cleanupError) { throw new AggregateError([safeError, redactRuntimeError(cleanupError, [owned.secret])], safeError.message); } }
+      throw safeError;
     }
   }
 
@@ -270,15 +271,14 @@ export class RuntimeSessionCoordinator {
     owned.state = "stopping";
     let first: unknown; let result: StopResult | undefined;
     const attempt = async (action: (() => void | Promise<void>) | undefined) => { if (!action) return true; try { await action(); return true; } catch (error) { first ??= error; return false; } };
+    let processConfirmed = owned.process === undefined;
+    await attempt(async () => { try { if (owned.process) result = await this.runner.stop(owned.process.childId); else await this.runner.stopCurrent(); processConfirmed = true; } catch (error) { processConfirmed = false; throw error; } });
     if (await attempt(owned.dap ? () => owned.dap!.close() : undefined)) owned.dap = undefined;
     if (await attempt(owned.bridge ? () => owned.bridge!.close() : undefined)) { owned.bridge = undefined; owned.bridgeRoot = undefined; owned.bridgeTransport = undefined; }
-    if (await attempt(owned.prepared ? () => owned.prepared!.close() : undefined)) owned.prepared = undefined;
+    if (processConfirmed && await attempt(owned.prepared ? () => owned.prepared!.close() : undefined)) owned.prepared = undefined;
     if (owned.lateCleanupPending) first ??= runtimeError("Runtime preparation cleanup is still pending.", "Retry stop after the bounded preparation resolves.");
-    let processConfirmed = true;
-    await attempt(async () => { try { result = owned.process ? await this.runner.stop(owned.process.childId) : await this.runner.stopCurrent(); } catch (error) { processConfirmed = false; throw error; } });
     const terminalExit = result?.exit ?? owned.process?.exit;
     const terminal: RuntimeStopResult = Object.freeze({ sessionId: owned.id, alreadyStopped: result?.alreadyStopped ?? true, graceful: result?.graceful ?? false, forced: result?.forced ?? false, ...(terminalExit ? { exit: terminalExit } : {}) });
-    processConfirmed ||= owned.process?.running === false;
     if (processConfirmed && !owned.dap && !owned.bridge && !owned.prepared && !owned.lateCleanupPending) { owned.secret = ""; this.lastStopped = terminal; this.clear(owned); }
     else { owned.state = "failed"; if (owned.process?.running) this.startMonitor(owned); }
     if (first) throw first;
@@ -328,7 +328,7 @@ function redactRuntimeSecret(value: string, secret: string): string { return sec
 function invalidSession() { return new GodotMcpError("invalid_args", "Unknown, stale, or unavailable runtime session.", "Pass the active session ID and retry only while that session is running."); }
 function runtimeError(message: string, hint: string) { return new GodotMcpError("godot_error", message, hint); }
 function degradedDap(owned: OwnedSession, status: DapClientStatus) { return new GodotMcpError("not_connected", "Godot debug adapter attachment failed; the process and runtime bridge remain active.", "Use the returned sessionId with runtime bridge, output, or stop tools.", Object.freeze({ sessionId: owned.id, state: "running", pid: owned.process!.pid, ...(owned.bridgeTransport ? { bridgeTransport: owned.bridgeTransport } : {}), ...(status.degradation ? { degradation: status.degradation } : {}) })); }
-async function cleanup(value: RuntimeLifecycle | undefined, failures: unknown[]): Promise<boolean> { if (!value) return true; try { await value.close(); return true; } catch (error) { failures.push(error); return false; } }
+async function cleanup(value: RuntimeLifecycle | undefined, failures: unknown[], redact: (error: unknown) => Error = error => error instanceof Error ? error : new Error(String(error))): Promise<boolean> { if (!value) return true; try { await value.close(); return true; } catch (error) { failures.push(redact(error)); return false; } }
 function optionalOwn(value: unknown, key: string): unknown { if (!value || typeof value !== "object") return undefined; let descriptor: PropertyDescriptor | undefined; try { descriptor = Object.getOwnPropertyDescriptor(value, key); } catch { throw invalidBridge(); } if (!descriptor) return undefined; if (!("value" in descriptor)) throw invalidBridge(); return descriptor.value; }
 function normalizeBreakpoint(value: unknown): Readonly<Record<string, unknown>> {
   const verified = optionalOwn(value, "verified"); if (typeof verified !== "boolean") throw invalidBridge();

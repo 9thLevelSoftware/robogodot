@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
 import { resolveConfig } from "../src/config.js";
 import { createRuntimeService } from "../src/index.js";
 import { ProcessRunner } from "../src/runtime/process.js";
+import { RuntimeBootstrap } from "../src/runtime/bootstrap.js";
+import { toToolError } from "../src/errors.js";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 
 const processView = (running = true) => ({ childId: "child", pid: 42, startedAt: 100, running, exit: undefined, output: vi.fn().mockReturnValue({ records: [], next: 0, lost: 0, truncated: false }) });
 const options = { godotPath: "godot", projectPath: "game" };
@@ -239,7 +243,7 @@ describe("RuntimeSessionCoordinator", () => {
     expect(coordinator.attachBridge(session.id, bridge)).toMatchObject({ state: "running" });
     expect(coordinator.attachDap(session.id, dap)).toMatchObject({ state: "debug_ready" });
     await expect(coordinator.stop(session.id)).rejects.toThrow("dap failed");
-    expect(order).toEqual(["dap", "bridge", "process"]); expect(coordinator.state).toBe("failed");
+    expect(order).toEqual(["process", "dap", "bridge"]); expect(coordinator.state).toBe("failed");
   });
 
   it("locks the first bridge and screenshot containment authority for the active session", async () => {
@@ -250,7 +254,7 @@ describe("RuntimeSessionCoordinator", () => {
     coordinator.attachBridge(session.id, original, "C:/original-authority");
     expect(() => coordinator.attachBridge(session.id, replacement, "C:/replacement-authority")).toThrowError(expect.objectContaining({ code: "godot_error" }));
     await coordinator.sceneTree(session.id, 8); expect(original.request).toHaveBeenCalledOnce(); expect(replacement.request).not.toHaveBeenCalled();
-    await coordinator.stop(session.id); expect(order).toEqual(["original", "process"]); expect(replacement.close).not.toHaveBeenCalled();
+    await coordinator.stop(session.id); expect(order).toEqual(["process", "original"]); expect(replacement.close).not.toHaveBeenCalled();
   });
 
   it("cleans a failed start through stopCurrent and close handles a launch in progress", async () => {
@@ -287,7 +291,7 @@ describe("RuntimeSessionCoordinator", () => {
     coordinator.attachBridge(session.id, { close: async () => { order.push("bridge"); } }); coordinator.attachDap(session.id, { close: async () => { order.push("dap"); } });
     Reflect.defineProperty(managed, "running", { value: false }); Reflect.defineProperty(managed, "exit", { value: { code: 7, signal: null, at: 101 } });
     await vi.advanceTimersByTimeAsync(10); const raced = coordinator.stop(session.id); await expect(raced).resolves.toMatchObject({ sessionId: session.id, exit: { code: 7 } });
-    expect(order).toEqual(["dap", "bridge", "process"]); expect(await coordinator.stop(session.id)).toEqual(await raced); vi.useRealTimers();
+    expect(order).toEqual(["process", "dap", "bridge"]); expect(await coordinator.stop(session.id)).toEqual(await raced); vi.useRealTimers();
   });
 
   it("cleans attached starting seams in order, aggregates cleanup errors, and retains unconfirmed ownership", async () => {
@@ -295,7 +299,7 @@ describe("RuntimeSessionCoordinator", () => {
     const runner = { start: vi.fn().mockReturnValue(pending), stop: vi.fn(), stopCurrent: vi.fn().mockImplementation(async () => { order.push("process"); throw new Error("owned"); }) };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "a".repeat(32) }); const launched = coordinator.launch("debug", options);
     coordinator.attachBridge("a".repeat(32), { close: async () => { order.push("bridge"); throw new Error("bridge"); } }); coordinator.attachDap("a".repeat(32), { close: async () => { order.push("dap"); throw new Error("dap"); } });
-    reject(new Error("launch")); const error = await launched.catch(value => value); expect(error).toBeInstanceOf(AggregateError); expect(error.errors[0].message).toBe("launch"); expect(order).toEqual(["dap", "bridge", "process"]);
+    reject(new Error("launch")); const error = await launched.catch(value => value); expect(error).toBeInstanceOf(AggregateError); expect(error.errors[0].message).toBe("launch"); expect(order).toEqual(["process", "dap", "bridge"]);
     expect(coordinator.state).toBe("failed"); await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
   });
 
@@ -318,6 +322,67 @@ describe("RuntimeSessionCoordinator", () => {
     await expect(coordinator.launch("normal", options)).rejects.toMatchObject({ code: "godot_error" });
     await expect(coordinator.stop(id)).resolves.toMatchObject({ sessionId: id });
     expect(bridgeClose).toHaveBeenCalledTimes(2); expect(artifactClose).toHaveBeenCalledTimes(2); expect(runner.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it("proves the process before closing the actual RuntimeBootstrap staging owner and retries the same stage", async () => {
+    const userRoot = await realpath(await mkdtemp(`${tmpdir()}/robogodot-session-stage-`));
+    const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockImplementation(async (_method, params: any) => {
+      const sessionRootPath = join(userRoot, ".mcp", params.sessionId);
+      await mkdir(sessionRootPath, { recursive: true });
+      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 1, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
+    }) });
+    const managed = processView();
+    const stop = vi.fn()
+      .mockRejectedValueOnce(new Error("process tree proof unavailable"))
+      .mockImplementationOnce(async () => { Reflect.defineProperty(managed, "running", { value: false }); return { childId: "child", alreadyStopped: false, graceful: false, forced: true }; });
+    const runner = { start: vi.fn().mockResolvedValue(managed), stop, stopCurrent: vi.fn() };
+    const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn(), close: vi.fn() };
+    const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+    const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap, runtimeClientFactory: () => client as any });
+    const session = await service.launch("normal", {});
+    const sessionRoot = await realpath(join(userRoot, ".mcp", session.id));
+    const cleanup = vi.spyOn(bootstrap, "cleanup");
+    await expect(service.stop(session.id)).rejects.toThrow("process tree proof unavailable");
+    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).resolves.toContain(session.id);
+    expect(cleanup).not.toHaveBeenCalled();
+
+    await expect(service.stop(session.id)).resolves.toMatchObject({ forced: true });
+    expect(cleanup).toHaveBeenCalledOnce();
+    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).rejects.toThrow();
+    await rm(userRoot, { recursive: true, force: true });
+  });
+
+  it("retains actual RuntimeBootstrap staging when async connect fails before process proof, then closes it on retry", async () => {
+    const userRoot = await realpath(await mkdtemp(`${tmpdir()}/robogodot-session-connect-stage-`));
+    let preparedSessionId = "";
+    const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockImplementation(async (_method, params: any) => {
+      preparedSessionId = params.sessionId;
+      const sessionRootPath = join(userRoot, ".mcp", preparedSessionId);
+      await mkdir(sessionRootPath, { recursive: true });
+      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 1, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
+    }) });
+    const managed = processView();
+    const stop = vi.fn().mockRejectedValueOnce(new Error("connect cleanup proof unavailable")).mockResolvedValueOnce({ childId: "child", alreadyStopped: false, graceful: false, forced: true });
+    const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("safe async connect failure")), request: vi.fn(), close: vi.fn() };
+    const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
+    const service = createRuntimeService(config, {} as any, { runner: { start: vi.fn().mockResolvedValue(managed), stop, stopCurrent: vi.fn() } as any, bootstrap, runtimeClientFactory: () => client as any });
+    await expect(service.launch("normal", {})).rejects.toThrow("safe async connect failure");
+    const sessionRoot = await realpath(join(userRoot, ".mcp", preparedSessionId));
+    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).resolves.toContain(preparedSessionId);
+    await expect(service.stop(preparedSessionId)).resolves.toMatchObject({ forced: true });
+    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).rejects.toThrow();
+    await rm(userRoot, { recursive: true, force: true });
+  });
+
+  it("redacts a token-bearing asynchronous runtime connect failure before serialization", async () => {
+    const token = "runtime-connect-token-012345678901234567890123";
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
+    const prepared = { process: options, connect: vi.fn().mockRejectedValue(new Error(`safe connect failure: ${token}`)), close: vi.fn() };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, secret: () => token });
+    const error = await coordinator.integratedLaunch("normal", async () => prepared as any).catch(value => value);
+    const serialized = toToolError(error).content[0]!.text;
+    expect(serialized).toContain("safe connect failure");
+    expect(serialized).not.toContain(token);
   });
 
   it("retains unconfirmed ownership through close and permits later exact-session retry", async () => {

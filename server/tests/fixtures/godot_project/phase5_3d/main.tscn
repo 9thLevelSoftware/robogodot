@@ -1,6 +1,6 @@
 [gd_scene load_steps=4 format=3]
 
-[ext_resource type="Script" path="res://runtime_fixture.gd" id="1_fixture"]
+[ext_resource type="Script" path="res://phase5_3d/runtime_fixture.gd" id="1_fixture"]
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_character"]
 radius = 0.45

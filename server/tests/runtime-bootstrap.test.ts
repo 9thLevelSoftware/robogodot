@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeBootstrap } from "../src/runtime/bootstrap.js";
+import { toToolError } from "../src/errors.js";
 
 const roots: string[] = [];
 const SESSION = "0123456789abcdef0123456789abcdef";
@@ -41,6 +42,16 @@ describe("RuntimeBootstrap", () => {
     const config = await bootstrap.prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301 });
     expect(f.bridge.call).toHaveBeenCalledWith("runtime.prepare", { sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301 }, { timeoutMs: 15_000, maxRequestBytes: 32_768 });
     expect(JSON.parse(await readFile(config.args[4]!, "utf8"))).toMatchObject({ scene: SCENE });
+  });
+
+  it("redacts the runtime token from an asynchronous bootstrap failure at the serialized error boundary", async () => {
+    const f = await fixture();
+    const safeMessage = "safe bootstrap connection failure";
+    f.bridge.call.mockRejectedValueOnce(new Error(`${safeMessage}: ${TOKEN}`));
+    const error = await new RuntimeBootstrap(f.bridge).prepare({ sessionId: SESSION, token: TOKEN, protocolVersion: 1, preferredPort: 9301, scene: SCENE }).catch(value => value);
+    const serialized = toToolError(error).content[0]!.text;
+    expect(serialized).toContain(safeMessage);
+    expect(serialized).not.toContain(TOKEN);
   });
 
   it.each([

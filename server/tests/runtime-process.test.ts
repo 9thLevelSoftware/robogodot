@@ -202,7 +202,7 @@ describe("ProcessRunner", () => {
     const spawn = vi.fn().mockReturnValue(owned); const runner = new ProcessRunner({ spawn, validate: vi.fn().mockResolvedValue(undefined) } as any);
     await expect(runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/PID/);
     await new Promise((resolve) => setImmediate(resolve));
-    expect(owned.listenerCount("error")).toBe(0); expect(owned.stdout.listenerCount("error")).toBe(0); expect(owned.stderr.listenerCount("error")).toBe(0);
+    expect(owned.listenerCount("error")).toBe(1); expect(owned.stdout.listenerCount("error")).toBe(1); expect(owned.stderr.listenerCount("error")).toBe(1);
   });
 
   it("retains a missing-PID failed start until bounded cleanup can prove the same child", async () => {
@@ -228,6 +228,84 @@ describe("ProcessRunner", () => {
       expect(terminateTree.mock.calls[0]![0]).toBe(owned);
       expect(terminateTree.mock.calls[1]![0]).toBe(owned);
       expect(verifyTree).toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps stopCurrent ownership after a natural leader exit until tree proof succeeds", async () => {
+    const verifyTree = vi.fn().mockRejectedValueOnce(new Error("descendant still alive")).mockResolvedValueOnce(undefined);
+    const terminateTree = vi.fn().mockResolvedValue(undefined);
+    const value = await started(fixture({ verifyTree, terminateTree }));
+    value.owned.exitCode = 0;
+    value.owned.emit("exit", 0, null);
+    value.owned.stdout.emit("close");
+    value.owned.stderr.emit("close");
+
+    await expect(value.runner.stopCurrent()).resolves.toMatchObject({ forced: true });
+    expect(verifyTree).toHaveBeenCalledTimes(2);
+    expect(terminateTree).toHaveBeenCalledWith(value.owned, expect.any(Number));
+  });
+
+  it("retains an asynchronously failed missing-PID child until the same child can be proven", async () => {
+    vi.useFakeTimers();
+    try {
+      const owned = childWithoutPid();
+      const verifyTree = vi.fn().mockRejectedValueOnce(new Error("missing-PID proof unavailable")).mockResolvedValueOnce(undefined);
+      owned.kill.mockImplementation(() => { queueMicrotask(() => owned.emit("error", new Error("async missing-PID failure"))); return true; });
+      const runner = new ProcessRunner({ spawn: vi.fn().mockReturnValue(owned), verifyTree, validate: vi.fn().mockResolvedValue(undefined) } as any);
+      const starting = runner.start({ godotPath: "g", projectPath: "p" });
+      const rejection = expect(starting).rejects.toThrow(/missing-PID proof unavailable|PID/);
+      await vi.waitFor(() => expect(owned.listenerCount("error")).toBe(1));
+      owned.stdout.emit("close");
+      owned.stderr.emit("close");
+      await rejection;
+
+      await expect(runner.stopCurrent()).resolves.toMatchObject({ alreadyStopped: true });
+      expect(verifyTree).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("uses the default Windows ProcessRunner composition for owned descendants and taskkill proof", async () => {
+    const root = { pid: 1234, parentPid: 1, creationDate: "root" };
+    const descendant = { pid: 1235, parentPid: 1234, creationDate: "descendant" };
+    let alive = true;
+    const query = vi.fn(async () => alive ? [root, descendant] : []);
+    const owned = child();
+    const spawn = vi.fn().mockReturnValue(owned);
+    const taskkill = vi.fn(async () => {
+      alive = false;
+      owned.exitCode = 0;
+      queueMicrotask(() => { owned.emit("exit", 0, "SIGKILL"); owned.stdout.emit("close"); owned.stderr.emit("close"); });
+    });
+    const value = { runner: new ProcessRunner({ spawn, validate: vi.fn().mockResolvedValue(undefined), platform: "win32", windowsProcessQuery: query, terminateWindowsProcessTree: taskkill } as any), owned, spawn, terminateTree: vi.fn() };
+    const startedValue = await started(value);
+    startedValue.owned.kill.mockImplementation(() => {
+      startedValue.owned.exitCode = 0;
+      queueMicrotask(() => { startedValue.owned.emit("exit", 0, "SIGTERM"); startedValue.owned.stdout.emit("close"); startedValue.owned.stderr.emit("close"); });
+      return true;
+    });
+
+    await expect(startedValue.runner.stop(startedValue.managed.childId)).resolves.toMatchObject({ forced: true });
+    expect(taskkill).toHaveBeenCalledWith(1234, expect.any(Number));
+    expect(query).toHaveBeenCalled();
+  });
+
+  it("retains the default Windows ProcessRunner owner when taskkill times out before proof", async () => {
+    vi.useFakeTimers();
+    try {
+      const root = { pid: 1234, parentPid: 1, creationDate: "root" };
+      const descendant = { pid: 1235, parentPid: 1234, creationDate: "descendant" };
+      const query = vi.fn(async () => [root, descendant]);
+      const taskkill = vi.fn(() => new Promise<void>(() => {}));
+      const owned = child();
+      const spawn = vi.fn().mockReturnValue(owned);
+      const value = await started({ runner: new ProcessRunner({ spawn, validate: vi.fn().mockResolvedValue(undefined), platform: "win32", windowsProcessQuery: query, terminateWindowsProcessTree: taskkill } as any), owned, spawn, terminateTree: vi.fn() });
+
+      const stopping = value.runner.stop(value.managed.childId);
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(stopping).rejects.toThrow(/Windows process-tree cleanup remained unproven|taskkill timed out|exact-child exit|taskkill/i);
+      expect(value.managed.running).toBe(true);
+      await expect(value.runner.start({ godotPath: "g", projectPath: "p" })).rejects.toThrow(/already/);
+      expect(taskkill).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
 
