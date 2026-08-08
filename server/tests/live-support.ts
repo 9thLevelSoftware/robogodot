@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 import type { EventEmitter } from "node:events";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { cp, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -36,11 +36,43 @@ export async function acquireWithCleanup<T>(setup: (owner: CleanupOwner) => Prom
   catch (error) { await runCleanupSteps(error, steps); closed = true; throw error; }
 }
 
+const ISOLATED_PROJECT_PREFIX = "robogodot-phase4-";
+
+async function canonicalStagingRoot(): Promise<string> {
+  const stagingRoot = await realpath(tmpdir());
+  assertDirectory(stagingRoot, await lstat(stagingRoot), "Temporary staging root");
+  return stagingRoot;
+}
+
+function sourceRelativePath(sourceRoot: string, candidate: string): string {
+  const value = relative(sourceRoot, candidate);
+  return value === "" ? "." : value.split(/[\\\\/]/).join("/");
+}
+
+async function assertNoSourceSymlinks(sourceRoot: string, candidate: string): Promise<void> {
+  const entry = await lstat(candidate);
+  if (entry.isSymbolicLink()) throw new Error(`Unsafe source project symlink at ${sourceRelativePath(sourceRoot, candidate)}.`);
+  if (!entry.isDirectory()) return;
+  for (const name of await readdir(candidate)) await assertNoSourceSymlinks(sourceRoot, join(candidate, name));
+}
+
 export async function createIsolatedGodotProject(sourceRoot: string): Promise<string> {
-  const created = await mkdtemp(`${tmpdir()}${sep}robogodot-phase4-`);
+  const sourceEntry = await lstat(sourceRoot);
+  assertDirectory(sourceRoot, sourceEntry, "Source project root");
+  await assertNoSourceSymlinks(sourceRoot, sourceRoot);
+  const stagingRoot = await canonicalStagingRoot();
+  const created = await mkdtemp(join(stagingRoot, ISOLATED_PROJECT_PREFIX));
   try {
     const destination = await realpath(created);
-    await cp(sourceRoot, destination, { recursive: true, filter: (candidate) => !relative(sourceRoot, candidate).split(/[\\/]/).includes(".godot") });
+    await cp(sourceRoot, destination, {
+      recursive: true,
+      filter: async (candidate) => {
+        const entry = await lstat(candidate);
+        if (entry.isSymbolicLink()) throw new Error(`Unsafe source project symlink at ${sourceRelativePath(sourceRoot, candidate)}.`);
+        return !sourceRelativePath(sourceRoot, candidate).split("/").includes(".godot");
+      },
+    });
+    await assertNoSourceSymlinks(destination, destination);
     return destination;
   } catch (error) {
     await rm(created, { recursive: true, force: true }); throw error;
@@ -114,11 +146,72 @@ export async function removeVerifiedIsolatedProject(isolatedProjectPath: string)
   const entry = await lstatIfPresent(isolatedProjectPath);
   if (!entry) return;
   assertDirectory(isolatedProjectPath, entry, "Isolated project root");
+  const stagingRoot = await canonicalStagingRoot();
   const projectPath = await realpath(isolatedProjectPath);
   assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
+  const child = relative(stagingRoot, projectPath);
+  if (child === "" || child.includes(sep) || !basename(projectPath).startsWith(ISOLATED_PROJECT_PREFIX)) {
+    throw new Error("Isolated project root must be a direct robogodot-phase4- child of the trusted temporary staging root.");
+  }
   await rm(projectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
+async function ensurePrivateDirectory(projectPath: string, name: string): Promise<string> {
+  const candidate = join(projectPath, name);
+  const existing = await lstatIfPresent(candidate);
+  if (!existing) await mkdir(candidate);
+  const entry = await lstat(candidate);
+  assertDirectory(candidate, entry, `Isolated ${name} directory`);
+  const resolved = await realpath(candidate);
+  if (!isContainedPath(projectPath, resolved)) throw new Error(`Isolated ${name} directory must remain beneath the isolated project root.`);
+  return resolved;
+}
+
+/** Build only the documented runtime environment; never spread the parent environment into Godot. */
+export async function createMinimalGodotEnvironment(
+  isolatedProjectPath: string,
+  token: string,
+  port: number,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  options: { home?: string } = {},
+): Promise<NodeJS.ProcessEnv> {
+  const entry = await lstat(isolatedProjectPath);
+  assertDirectory(isolatedProjectPath, entry, "Isolated project root");
+  const projectPath = await realpath(isolatedProjectPath);
+  assertDirectory(projectPath, await lstat(projectPath), "Resolved isolated project root");
+  const home = await ensurePrivateDirectory(projectPath, ".godot-test-home");
+  const config = await ensurePrivateDirectory(projectPath, ".godot-test-config");
+  const cache = await ensurePrivateDirectory(projectPath, ".godot-test-cache");
+  const temporary = await ensurePrivateDirectory(projectPath, ".godot-test-tmp");
+  const names = platform === "win32"
+    ? ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+    : ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+  const environment: NodeJS.ProcessEnv = {};
+  for (const name of names) if (sourceEnv[name] !== undefined) environment[name] = sourceEnv[name];
+  environment.PATH ??= platform === "win32" ? "" : "/usr/bin:/bin";
+  const userHome = options.home ?? home;
+  environment.HOME = userHome;
+  environment.XDG_CONFIG_HOME = config;
+  environment.XDG_CACHE_HOME = cache;
+  environment.TMPDIR = temporary;
+  if (platform === "win32") {
+    environment.USERPROFILE = userHome;
+    environment.APPDATA = config;
+    environment.LOCALAPPDATA = cache;
+    environment.TEMP = temporary;
+    environment.TMP = temporary;
+  }
+  environment.GODOT_MCP_TOKEN = token;
+  environment.GODOT_MCP_PORT = String(port);
+  return environment;
+}
+
+/** Remove an isolated project only after the caller proves exact process/tree teardown. */
+export async function cleanupLiveProject(isolatedProjectPath: string, terminate: () => Promise<void>): Promise<void> {
+  await terminate();
+  await removeVerifiedIsolatedProject(isolatedProjectPath);
+}
 export async function allocateLoopbackPort(): Promise<number> {
   const server = createServer();
   server.listen(0, "127.0.0.1");
@@ -146,7 +239,12 @@ export function waitForProcessExit(child: ExitProcess, timeoutMs: number): Promi
 }
 
 export function waitForPidExit(pid: number, timeoutMs: number, isAlive: (pid: number) => boolean = (candidate) => {
-  try { process.kill(candidate, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  try { process.kill(candidate, 0); return true; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    throw new Error(`Could not prove PID ${candidate} is gone: ${code ?? String(error)}`);
+  }
 }): Promise<void> {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs;
@@ -159,7 +257,97 @@ export function waitForPidExit(pid: number, timeoutMs: number, isAlive: (pid: nu
   });
 }
 
-export function captureBoundedOutput(stdout: Readable, stderr: Readable, limit = 16_384): OutputCapture {
+interface TerminableProcess extends ExitProcess { kill(signal?: NodeJS.Signals): boolean }
+
+async function waitForChildAndGroup(child: TerminableProcess, pid: number, timeoutMs: number, isGroupAlive: (pid: number) => boolean): Promise<void> {
+  const results = await Promise.allSettled([waitForProcessExit(child, timeoutMs), waitForPidExit(pid, timeoutMs, isGroupAlive)]);
+  const failure = results.find(result => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+}
+
+function defaultPidIsAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    throw new Error(`Could not prove PID ${pid} is gone: ${code ?? String(error)}`);
+  }
+}
+
+function defaultGroupIsAlive(pid: number): boolean {
+  try { process.kill(-pid, 0); return true; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    let leader = "unknown";
+    try { process.kill(pid, 0); leader = "alive"; } catch (leaderError) { leader = (leaderError as NodeJS.ErrnoException).code ?? "error"; }
+    throw new Error(`Could not prove process group ${pid} is gone: ${code ?? "unknown"} (leader ${leader})`);
+  }
+}
+
+function defaultSignalGroup(pid: number, signal: NodeJS.Signals): void {
+  try { process.kill(-pid, signal); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ESRCH") throw new Error(`Could not signal process group ${pid}: ${code ?? String(error)}`);
+  }
+}
+
+export async function terminateProcessTree(options: {
+  child: TerminableProcess;
+  pid?: number;
+  platform?: NodeJS.Platform;
+  terminateMs: number;
+  killMs: number;
+  isGroupAlive?: (pid: number) => boolean;
+  signalGroup?: (pid: number, signal: NodeJS.Signals) => void;
+  terminateWindowsProcessTree?: (pid: number, timeoutMs: number) => Promise<void>;
+}): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const pid = options.pid;
+  if (pid === undefined) {
+    if (options.child.exitCode !== null) return;
+    options.child.kill("SIGTERM");
+    try { await waitForProcessExit(options.child, options.terminateMs); }
+    catch (terminationError) {
+      options.child.kill("SIGKILL");
+      try { await waitForProcessExit(options.child, options.killMs); }
+      catch { throw terminationError; }
+    }
+    return;
+  }
+  const isGroupAlive = options.isGroupAlive ?? defaultGroupIsAlive;
+  const signalGroup = options.signalGroup ?? defaultSignalGroup;
+  if (platform === "win32") {
+    if (options.child.exitCode !== null) {
+      await waitForPidExit(pid, options.terminateMs, defaultPidIsAlive);
+      return;
+    }
+    if (!options.terminateWindowsProcessTree) throw new Error("Windows process-tree termination proof is unavailable.");
+    await options.terminateWindowsProcessTree(pid, options.terminateMs);
+    await waitForChildAndGroup(options.child, pid, options.terminateMs, options.isGroupAlive ?? defaultPidIsAlive);
+    return;
+  }
+  if (isGroupAlive(pid)) signalGroup(pid, "SIGTERM");
+  if (options.child.exitCode === null) options.child.kill("SIGTERM");
+  try {
+    await waitForChildAndGroup(options.child, pid, options.terminateMs, isGroupAlive);
+  } catch (terminationError) {
+    let escalationError: unknown;
+    try { signalGroup(pid, "SIGKILL"); } catch (error) { escalationError = error; }
+    try { if (options.child.exitCode === null) options.child.kill("SIGKILL"); }
+    catch (error) { escalationError ??= error; }
+    try { await waitForChildAndGroup(options.child, pid, options.killMs, isGroupAlive); }
+    catch { throw terminationError; }
+    if (escalationError !== undefined) throw escalationError;
+  }
+}
+
+export function redactSecrets(value: string, secrets: readonly string[]): string {
+  return secrets.filter(secret => secret.length > 0).reduce((result, secret) => result.replaceAll(secret, "[redacted]"), value);
+}
+
+export function captureBoundedOutput(stdout: Readable, stderr: Readable, limit = 16_384, secrets: readonly string[] = []): OutputCapture {
   let out = Buffer.alloc(0);
   let err = Buffer.alloc(0);
   const append = (current: Buffer, chunk: unknown): Buffer => {
@@ -173,7 +361,7 @@ export function captureBoundedOutput(stdout: Readable, stderr: Readable, limit =
   stdout.on("data", onStdout);
   stderr.on("data", onStderr);
   return {
-    diagnostics: () => `stdout: ${out.toString("utf8")}\nstderr: ${err.toString("utf8")}`,
+    diagnostics: () => redactSecrets(`stdout: ${out.toString("utf8")}\nstderr: ${err.toString("utf8")}`, secrets),
     dispose: () => {
       stdout.off("data", onStdout);
       stderr.off("data", onStderr);
@@ -184,7 +372,7 @@ export function captureBoundedOutput(stdout: Readable, stderr: Readable, limit =
 export async function launchWithPortRetry<T>(options: {
   attempts: number;
   allocatePort(): Promise<number>;
-  launch(port: number): T;
+  launch(port: number): T | Promise<T>;
   waitUntilConnected(process: T): Promise<void>;
   terminate(process: T): Promise<void>;
   diagnostics(process: T): string;
@@ -193,7 +381,7 @@ export async function launchWithPortRetry<T>(options: {
   const failures: string[] = [];
   for (let attempt = 1; attempt <= options.attempts; attempt++) {
     const port = await options.allocatePort();
-    const process = options.launch(port);
+    const process = await options.launch(port);
     try {
       await options.waitUntilConnected(process);
       return process;
@@ -244,7 +432,8 @@ export function waitForProcessConnection(options: {
 }
 
 export function liveTimeoutBudget(options: {
-  attempts: number; connectMs: number; terminateMs: number; reconnectMs: number; marginMs: number;
+  attempts: number; connectMs: number; terminateMs: number; killMs?: number; reconnectMs: number; marginMs: number;
 }): number {
-  return options.attempts * (options.connectMs + options.terminateMs) + options.reconnectMs + options.terminateMs + options.marginMs;
+  const killMs = options.killMs ?? 0;
+  return options.attempts * (options.connectMs + options.terminateMs + killMs) + options.reconnectMs + options.terminateMs + killMs + options.marginMs;
 }

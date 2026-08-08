@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, test, vi } from "vitest";
-import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, closeAllInOrder, createIsolatedGodotProject, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
+import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject, closeAllInOrder, createIsolatedGodotProject, createMinimalGodotEnvironment, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection, waitForProcessExit } from "./live-support.js";
 
 describe("live Godot process support", () => {
   test.each([undefined, "original"])("setup failure attempts every pre-owned cleanup and restores environment exactly from %s", async initial => {
@@ -46,6 +46,31 @@ describe("live Godot process support", () => {
       await expect(readFile(join(isolated, "phase4", "fixture.gd"), "utf8")).resolves.toContain("extends Node");
       await expect(readFile(join(isolated, ".godot", "volatile"), "utf8")).rejects.toThrow();
     } finally { if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); }
+  });
+  test("rejects a source project containing a nested symlink without touching its target", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-source-symlink-"));
+    const outside = await mkdtemp(join(tmpdir(), "phase4-source-sentinel-"));
+    try {
+      await mkdir(join(source, "nested"));
+      await writeFile(join(outside, "sentinel"), "must survive");
+      await symlink(outside, join(source, "nested", "external"), "dir");
+      await expect(createIsolatedGodotProject(source)).rejects.toThrow(/nested[\\/]external.*symlink|unsafe.*nested[\\/]external/i);
+      await expect(readFile(join(outside, "sentinel"), "utf8")).resolves.toBe("must survive");
+    } finally {
+      await rm(source, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true });
+    }
+  });
+  test("rejects a symlink source root before creating an isolated project", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-source-root-target-"));
+    const parent = await mkdtemp(join(tmpdir(), "phase4-source-root-link-"));
+    const link = join(parent, "project");
+    try {
+      await writeFile(join(source, "sentinel"), "must survive"); await symlink(source, link, "dir");
+      await expect(createIsolatedGodotProject(link)).rejects.toThrow(/source.*root.*symlink/i);
+      await expect(readFile(join(source, "sentinel"), "utf8")).resolves.toBe("must survive");
+    } finally {
+      await rm(parent, { recursive: true, force: true }); await rm(source, { recursive: true, force: true });
+    }
   });
 
   test("rejects an existing symlinked addons directory without writing through it", async () => {
@@ -103,6 +128,25 @@ describe("live Godot process support", () => {
       await expect(readFile(join(outside, "do-not-remove"), "utf8")).resolves.toBe("preserve");
     } finally {
       await rm(parent, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true });
+    }
+  });
+  test("refuses to remove an ordinary directory outside the trusted staging naming contract", async () => {
+    const external = await mkdtemp(join(tmpdir(), "phase4-external-"));
+    try {
+      await writeFile(join(external, "do-not-remove"), "preserve");
+      await expect(removeVerifiedIsolatedProject(external)).rejects.toThrow(/staging|robogodot-phase4/i);
+      await expect(readFile(join(external, "do-not-remove"), "utf8")).resolves.toBe("preserve");
+    } finally { await rm(external, { recursive: true, force: true }); }
+  });
+  test("does not remove an isolated project when teardown proof fails", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-cleanup-source-"));
+    let isolated: string | undefined;
+    try {
+      await writeFile(join(source, "sentinel"), "must survive"); isolated = await createIsolatedGodotProject(source);
+      await expect(cleanupLiveProject(isolated, async () => { throw new Error("process tree teardown was not proven"); })).rejects.toThrow(/not proven/);
+      await expect(readFile(join(isolated, "sentinel"), "utf8")).resolves.toBe("must survive");
+    } finally {
+      if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true });
     }
   });
   test("attempts every cleanup step and preserves the primary failure", async () => {
@@ -163,6 +207,27 @@ describe("live Godot process support", () => {
     expect(capture.diagnostics()).toContain("stdout: xxxx");
     capture.dispose();
   });
+  test("redacts the MCP token from captured diagnostics", () => {
+    const stdout = new PassThrough(); const stderr = new PassThrough(); const token = "secret-token-012345678901234567890123";
+    const capture = captureBoundedOutput(stdout, stderr, 1_024, [token]);
+    stdout.write(`Godot failed with ${token}`); stderr.write(token);
+    expect(capture.diagnostics()).not.toContain(token); expect(capture.diagnostics()).toContain("[redacted]"); capture.dispose();
+  });
+  test("constructs a minimal child environment without inherited secrets", async () => {
+    const source = await mkdtemp(join(tmpdir(), "phase4-env-source-")); let isolated: string | undefined;
+    const token = "env-token-012345678901234567890123456789";
+    try {
+      await writeFile(join(source, "project.godot"), "[application]\n"); isolated = await createIsolatedGodotProject(source);
+      const env = await createMinimalGodotEnvironment(isolated, token, 43123, {
+        PATH: "/bin", GODOT_PARENT_SECRET: "do-not-inherit", AWS_SECRET_ACCESS_KEY: "also-do-not-inherit", HOME: "/parent-home",
+      });
+      expect(env.PATH).toBe("/bin"); expect(env.GODOT_MCP_TOKEN).toBe(token); expect(env.GODOT_MCP_PORT).toBe("43123");
+      expect(env.GODOT_PARENT_SECRET).toBeUndefined(); expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(env.HOME).toContain(isolated); expect(env.TMPDIR).toContain(isolated);
+    } finally {
+      if (isolated) await rm(isolated, { recursive: true, force: true }); await rm(source, { recursive: true, force: true });
+    }
+  });
 
   test("reaps a classified bind collision and retries with a fresh OS-assigned port", async () => {
     const terminate = vi.fn(async () => undefined);
@@ -208,6 +273,42 @@ describe("live Godot process support", () => {
     expect(child.listenerCount("error")).toBe(0);
     expect(child.listenerCount("exit")).toBe(0);
   });
+  test("escalates an ignored SIGTERM to SIGKILL for both child and process group", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; pid?: number; kill: (signal?: "SIGTERM" | "SIGKILL") => boolean };
+    child.exitCode = null; child.pid = 8765; const signals: string[] = []; let groupAlive = true;
+    child.kill = signal => { signals.push(`child:${signal}`); if (signal === "SIGKILL") { child.exitCode = 137; child.emit("exit", 137); } return true; };
+    await expect(terminateProcessTree({
+      child, pid: child.pid, platform: "darwin", terminateMs: 5, killMs: 1_000,
+      isGroupAlive: () => groupAlive,
+      signalGroup: (_pid, signal) => { signals.push(`group:${signal}`); groupAlive = signal === "SIGTERM"; },
+    })).resolves.toBeUndefined();
+    expect(signals).toEqual(["group:SIGTERM", "child:SIGTERM", "group:SIGKILL", "child:SIGKILL"]);
+  });
+  test("escalates an exact child without a PID from SIGTERM to SIGKILL", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; kill: (signal?: "SIGTERM" | "SIGKILL") => boolean };
+    child.exitCode = null; const signals: string[] = [];
+    child.kill = signal => { signals.push(String(signal)); if (signal === "SIGKILL") { child.exitCode = 137; child.emit("exit", 137); } return true; };
+    await expect(terminateProcessTree({ child, terminateMs: 5, killMs: 50 })).resolves.toBeUndefined();
+    expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  test("refuses Windows cleanup when process-tree termination is unproven", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; pid?: number; kill: ReturnType<typeof vi.fn> };
+    child.exitCode = null; child.pid = 8766; child.kill = vi.fn(() => true);
+    await expect(terminateProcessTree({
+      child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5,
+      terminateWindowsProcessTree: async () => { throw new Error("taskkill tree failed"); },
+    })).rejects.toThrow(/taskkill tree failed/);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  test("accepts an already-exited Windows child only after exact PID absence is proven", async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; pid?: number; kill: (signal?: "SIGTERM" | "SIGKILL") => boolean };
+    child.exitCode = 0; child.pid = 8767; child.kill = vi.fn(() => true);
+    const terminateTree = vi.fn(async () => { throw new Error("must not use broad taskkill fallback"); });
+    await expect(terminateProcessTree({ child, pid: child.pid, platform: "win32", terminateMs: 5, killMs: 5, terminateWindowsProcessTree: terminateTree })).resolves.toBeUndefined();
+    expect(terminateTree).not.toHaveBeenCalled();
+  });
 
   test("fails immediately when Godot exits before connecting", async () => {
     const child = new EventEmitter() as EventEmitter & { exitCode: number | null };
@@ -220,9 +321,9 @@ describe("live Godot process support", () => {
     expect(Date.now() - started).toBeLessThan(500);
   });
 
-  test("outer timeout budget exceeds every reachable internal deadline", () => {
-    const budget = liveTimeoutBudget({ attempts: 3, connectMs: 5_000, terminateMs: 7_000, reconnectMs: 20_000, marginMs: 5_000 });
-    expect(budget).toBe(68_000);
-    expect(budget).toBeGreaterThan(3 * (5_000 + 7_000) + 20_000 + 7_000);
+  test("outer timeout budget includes TERM and KILL escalation for every retry and final cleanup", () => {
+    const budget = liveTimeoutBudget({ attempts: 3, connectMs: 5_000, terminateMs: 7_000, killMs: 2_000, reconnectMs: 20_000, marginMs: 5_000 });
+    expect(budget).toBe(76_000);
+    expect(budget).toBe(3 * (5_000 + 7_000 + 2_000) + 20_000 + 7_000 + 2_000 + 5_000);
   });
 });
