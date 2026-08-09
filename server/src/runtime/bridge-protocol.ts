@@ -1,6 +1,68 @@
+import { computeResponseProof, verifyResponseProof, BRIDGE_ERROR_CODES, RUNTIME_PROTOCOL_VERSION, type BridgeErrorCode } from "./contract.js";
+export { computeResponseProof } from "./contract.js";
+
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 export const MAX_JSON_BYTES = 128 * 1024;
+
+export interface V2ResponseVerificationOptions {
+  readonly token: string;
+  readonly sessionId: string;
+}
+
+/** A parsed frame alongside its raw JSON text, preserving the exact bytes the sender used. */
+export interface RawFrame { readonly parsed: unknown; readonly rawText: string }
+
+/**
+ * Extract the raw JSON substring for the "result" or "error" top-level field
+ * from a v2 response. GDScript sorts dictionary keys alphabetically, so the
+ * key order is deterministic:
+ *   error?, id, responseNonce, responseProof, result?, sessionId, type, version
+ * We exploit this to locate the payload field without re-parsing.
+ */
+function extractPayloadJson(raw: string): string | undefined {
+  const resultIdx = raw.indexOf("\"result\":");
+  if (resultIdx >= 0) {
+    const start = resultIdx + 9; // "\"result\":".length
+    const end = raw.indexOf(",\"sessionId\":", start);
+    if (end >= 0) return raw.substring(start, end);
+  }
+  const errorIdx = raw.indexOf("\"error\":");
+  if (errorIdx >= 0) {
+    const start = errorIdx + 8; // "\"error\":".length
+    const end = raw.indexOf(",\"id\":", start);
+    if (end >= 0) return raw.substring(start, end);
+  }
+  return undefined;
+}
+
+export function verifyV2ResponseEnvelope(value: unknown, options: V2ResponseVerificationOptions, rawText?: string): { result?: unknown; error?: { code: BridgeErrorCode; retryable: boolean } } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid runtime bridge response envelope.");
+  const response = value as Record<string, unknown>;
+  if (response.type !== "response" || response.version !== RUNTIME_PROTOCOL_VERSION || response.sessionId !== options.sessionId || !Number.isSafeInteger(response.id)) throw new Error("Invalid runtime bridge response envelope.");
+  if (typeof response.responseNonce !== "string" || !/^[a-f0-9]{64}$/.test(response.responseNonce)) throw new Error("Invalid runtime bridge response nonce.");
+  if (typeof response.responseProof !== "string") throw new Error("Invalid runtime bridge response proof.");
+  const hasResult = Object.prototype.hasOwnProperty.call(response, "result");
+  const hasError = Object.prototype.hasOwnProperty.call(response, "error");
+  if (hasResult === hasError) throw new Error("Runtime bridge response must contain exactly one payload.");
+  // Use the raw payload JSON from the wire when available. GDScript's JSON.stringify
+  // may produce different float representations (e.g. 0.0 vs 0) than JS re-stringification,
+  // which would cause HMAC mismatches. The raw bytes are canonical.
+  const payloadJson = rawText ? (extractPayloadJson(rawText) ?? JSON.stringify(hasResult ? response.result : response.error)) : JSON.stringify(hasResult ? response.result : response.error);
+  if (payloadJson === undefined || !verifyResponseProof(response.responseProof, computeResponseProof(options.token, options.sessionId, response.id as number, response.responseNonce, payloadJson))) throw new Error("Runtime bridge response proof verification failed.");
+  if (hasResult) {
+    const payload = response.result;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid runtime bridge response result.");
+    const result = payload as Record<string, unknown>;
+    if (result.status !== "ok" || !Object.prototype.hasOwnProperty.call(result, "data")) throw new Error("Invalid runtime bridge response result.");
+    return { result: result.data };
+  }
+  const payload = response.error;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid runtime bridge response error.");
+  const error = payload as Record<string, unknown>;
+  if (typeof error.code !== "string" || !BRIDGE_ERROR_CODES.includes(error.code as BridgeErrorCode) || typeof error.retryable !== "boolean") throw new Error("Invalid runtime bridge response error.");
+  return { error: { code: error.code as BridgeErrorCode, retryable: error.retryable } };
+}
 
 export function encodeFrame(value: unknown): Buffer {
   const body = Buffer.from(JSON.stringify(plainJson(value)), "utf8");
@@ -10,15 +72,15 @@ export function encodeFrame(value: unknown): Buffer {
 
 export class FrameDecoder {
   private buffer = Buffer.alloc(0);
-  push(chunk: Buffer): unknown[] {
+  push(chunk: Buffer): RawFrame[] {
     if (this.buffer.length + chunk.length > MAX_BUFFER_BYTES) throw new Error("Runtime bridge receive buffer exceeds bound.");
-    this.buffer = Buffer.concat([this.buffer, chunk]); const output: unknown[] = [];
+    this.buffer = Buffer.concat([this.buffer, chunk]); const output: RawFrame[] = [];
     while (this.buffer.length >= 4) {
       const length = this.buffer.readUInt32BE(0);
       if (length === 0 || length > MAX_FRAME_BYTES || length > MAX_JSON_BYTES) throw new Error("Runtime bridge frame length is invalid.");
       if (this.buffer.length < length + 4) break;
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(this.buffer.subarray(4, length + 4)); this.buffer = this.buffer.subarray(length + 4);
-      output.push(JSON.parse(text));
+      const rawText = new TextDecoder("utf-8", { fatal: true }).decode(this.buffer.subarray(4, length + 4)); this.buffer = this.buffer.subarray(length + 4);
+      output.push({ parsed: JSON.parse(rawText), rawText });
     }
     return output;
   }

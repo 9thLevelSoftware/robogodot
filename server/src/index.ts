@@ -14,6 +14,7 @@ import { LspClient } from "./lsp/client.js";
 import { ProcessRunner, type ProcessStartOptions } from "./runtime/process.js";
 import { RuntimeSessionCoordinator } from "./runtime/session.js";
 import { RuntimeBootstrap } from "./runtime/bootstrap.js";
+import { RUNTIME_PROTOCOL_VERSION } from "./runtime/contract.js";
 import { RuntimeBridgeClient } from "./runtime/bridge-client.js";
 import { SandboxedProcessRunner, assertSandboxPlatform, validateRuntimeArguments, type SandboxLaunchRequest } from "./runtime/sandbox.js";
 import { createRuntimeProjectStage, RuntimeProjectStageCreationError, type RuntimePartialStageCleanup, type RuntimeProjectStage } from "./runtime/staging.js";
@@ -200,7 +201,7 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
         }
       };
       registerCleanup({ close: closeArtifacts });
-      prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: 1, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
+      prepared = await bootstrap.prepare({ sessionId, token, protocolVersion: RUNTIME_PROTOCOL_VERSION, preferredPort: runtimePort, ...(scene ? { scene } : {}) });
       try {
         stage = productionSandbox ? await createRuntimeProjectStage(paths.projectPath!, { platform: isolationPlatform }) : undefined;
       } catch (error) {

@@ -149,9 +149,10 @@ static func cleanup_runtime_session(session_id: String) -> Error:
 	if directory == null: return DirAccess.get_open_error()
 	var entries := directory.get_files()
 	var directories := directory.get_directories()
-	var config_name := "bridge-config-v1.json"
-	if not directories.is_empty() or entries.size() > 1 or entries.size() == 1 and entries[0] != config_name: return ERR_INVALID_DATA
+	var config_names := ["bridge-config-v1.json", "bridge-config-v2.json"]
+	if not directories.is_empty() or entries.size() > 1 or entries.size() == 1 and entries[0] not in config_names: return ERR_INVALID_DATA
 	if entries.size() == 1:
+		var config_name: String = entries[0]
 		if directory.is_link(config_name): return ERR_INVALID_DATA
 		var config_path := session_root.path_join(config_name)
 		var size := FileAccess.get_size(config_path)

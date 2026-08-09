@@ -3,10 +3,19 @@ import { Socket } from "node:net";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { BridgeLaunchConfig } from "./bootstrap.js";
-import { encodeFrame, FrameDecoder, MAX_JSON_BYTES, plainJson } from "./bridge-protocol.js";
+import { encodeFrame, FrameDecoder, MAX_JSON_BYTES, plainJson, verifyV2ResponseEnvelope, type RawFrame } from "./bridge-protocol.js";
+import { validateRuntimeCapabilities, REQUEST_PROOF_LABEL_V1, REQUEST_PROOF_LABEL_V2 } from "./contract.js";
 
 type Transport = "socket" | "file";
-interface SecretConfig { sessionId: string; token: string; protocolVersion: number; preferredPort: number }
+interface SecretConfig {
+  version: number;
+  sessionId: string;
+  token: string;
+  protocolVersion: number;
+  preferredPort: number;
+  addonFingerprint?: string;
+  capabilities?: readonly string[];
+}
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
 
 export class RuntimeBridgeClient {
@@ -22,7 +31,7 @@ export class RuntimeBridgeClient {
     }
     const path = config.configPath;
     const raw = await readFile(path); if (raw.length > 32_768) throw new Error("Runtime bridge config exceeds bound.");
-    const value = JSON.parse(raw.toString("utf8")) as SecretConfig; validateSecret(value, config.sessionId); this.secret = value; this.config = config;
+    const value = JSON.parse(raw.toString("utf8")) as SecretConfig; validateSecret(value, config.sessionId, config); this.secret = value; this.config = config;
   }
 
   async connect(config: BridgeLaunchConfig): Promise<Transport> {
@@ -48,7 +57,8 @@ export class RuntimeBridgeClient {
     if (this.exhausted || !Number.isSafeInteger(this.nextId)) throw new Error("Runtime bridge request ID exhausted.");
     const id = this.nextId; if (id === Number.MAX_SAFE_INTEGER) this.exhausted = true; else this.nextId++;
     const paramsJson = JSON.stringify(normalizedParams); const requestNonce = randomBytes(32).toString("hex");
-    const request = plainJson({ type: "request", version: this.secret.protocolVersion, sessionId, id, method, requestNonce, paramsJson, requestProof: proof(this.secret.token, "robogodot-request-v1", sessionId, this.secret.protocolVersion, String(id), method, requestNonce, paramsJson) }) as Record<string, unknown>;
+    const requestLabel = this.secret.protocolVersion === 2 ? REQUEST_PROOF_LABEL_V2 : REQUEST_PROOF_LABEL_V1;
+    const request = plainJson({ type: "request", version: this.secret.protocolVersion, sessionId, id, method, requestNonce, paramsJson, requestProof: proof(this.secret.token, requestLabel, sessionId, this.secret.protocolVersion, String(id), method, requestNonce, paramsJson) }) as Record<string, unknown>;
     const bytes = Buffer.from(JSON.stringify(request)); if (bytes.length > MAX_JSON_BYTES) throw new Error("Runtime bridge request exceeds bound.");
     this.published = true;
     if (this.transport === "file") { this.filePending++; try { return await this.queuedFileRequest<T>(id, request, Date.now() + timeoutMs); } finally { this.filePending--; } }
@@ -71,18 +81,27 @@ export class RuntimeBridgeClient {
       const fail = () => finish(new Error("Runtime bridge socket handshake failed.")); const closed = () => finish(new Error("Runtime bridge socket closed during handshake."));
       const timer = setTimeout(() => finish(new Error("Runtime bridge handshake deadline exceeded.")), Math.max(1, deadline - Date.now()));
       let serverNonce = ""; let confirmed = false;
-      const data = (chunk: Buffer) => { try { for (const raw of this.decoder.push(Buffer.from(chunk))) { const value = raw as Record<string, unknown>; if (!confirmed) { const nonce = value.serverNonce; const serverProof = value.serverProof; if (value.type !== "hello_ack" || value.version !== secret.protocolVersion || value.sessionId !== secret.sessionId || value.clientNonce !== clientNonce || typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce) || typeof serverProof !== "string" || !fixedProof(serverProof, proof(secret.token, "robogodot-server-v1", secret.sessionId, secret.protocolVersion, clientNonce, nonce))) throw new Error("Invalid runtime bridge mutual proof."); serverNonce = nonce; confirmed = true; socket.write(encodeFrame({ type: "hello_confirm", version: secret.protocolVersion, sessionId: secret.sessionId, clientNonce, serverNonce, confirmation: proof(secret.token, "robogodot-confirm-v1", secret.sessionId, secret.protocolVersion, clientNonce, serverNonce) }), error => { if (error) finish(new Error("Runtime bridge confirmation failed.")); }); continue; } const readyProof = value.readyProof; if (value.type !== "hello_ready" || value.version !== secret.protocolVersion || value.sessionId !== secret.sessionId || value.clientNonce !== clientNonce || value.serverNonce !== serverNonce || typeof readyProof !== "string" || !fixedProof(readyProof, proof(secret.token, "robogodot-ready-v1", secret.sessionId, secret.protocolVersion, clientNonce, serverNonce))) throw new Error("Invalid runtime bridge readiness proof."); finish(); } } catch (e) { finish(e as Error); } };
+      const data = (chunk: Buffer) => { try { for (const frame of this.decoder.push(Buffer.from(chunk))) { const value = frame.parsed as Record<string, unknown>; if (!confirmed) { const nonce = value.serverNonce; const serverProof = value.serverProof; if (value.type !== "hello_ack" || value.version !== secret.protocolVersion || value.sessionId !== secret.sessionId || value.clientNonce !== clientNonce || typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce) || typeof serverProof !== "string" || !fixedProof(serverProof, proof(secret.token, "robogodot-server-v1", secret.sessionId, secret.protocolVersion, clientNonce, nonce))) throw new Error("Invalid runtime bridge mutual proof."); serverNonce = nonce; confirmed = true; socket.write(encodeFrame({ type: "hello_confirm", version: secret.protocolVersion, sessionId: secret.sessionId, clientNonce, serverNonce, confirmation: proof(secret.token, "robogodot-confirm-v1", secret.sessionId, secret.protocolVersion, clientNonce, serverNonce) }), error => { if (error) finish(new Error("Runtime bridge confirmation failed.")); }); continue; } const readyProof = value.readyProof; if (value.type !== "hello_ready" || value.version !== secret.protocolVersion || value.sessionId !== secret.sessionId || value.clientNonce !== clientNonce || value.serverNonce !== serverNonce || typeof readyProof !== "string" || !fixedProof(readyProof, proof(secret.token, "robogodot-ready-v1", secret.sessionId, secret.protocolVersion, clientNonce, serverNonce))) throw new Error("Invalid runtime bridge readiness proof."); finish(); } } catch (e) { finish(e as Error); } };
       socket.once("error", fail); socket.once("close", closed); socket.on("data", data); socket.connect(secret.preferredPort, "127.0.0.1", () => socket.write(encodeFrame({ type: "hello", version: secret.protocolVersion, sessionId: secret.sessionId, clientNonce, clientProof: proof(secret.token, "robogodot-client-v1", secret.sessionId, secret.protocolVersion, clientNonce) })));
     });
     socket.removeAllListeners(); socket.setTimeout(0); socket.on("data", data => this.onData(Buffer.from(data))); socket.on("error", () => void this.close());
     socket.on("close", () => { for (const [id] of this.pending) this.rejectOne(id, new Error("Runtime bridge closed.")); });
   }
-  private onData(data: Buffer) { try { for (const value of this.decoder.push(data)) this.onMessage(value); } catch { void this.close(); } }
-  private onMessage(value: unknown) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return; const r = value as Record<string, unknown>;
-    const secret = this.secret; if (!secret || r.type !== "response" || !Number.isSafeInteger(r.id) || r.version !== secret.protocolVersion || r.sessionId !== secret.sessionId) return;
-    const id = r.id as number; const pending = this.pending.get(id); if (!pending) return; clearTimeout(pending.timer); this.pending.delete(id);
-    if (typeof r.error === "string") pending.reject(new Error(r.error)); else { try { pending.resolve(r.result); } catch (e) { pending.reject(e as Error); } }
+  private onData(data: Buffer) { try { for (const frame of this.decoder.push(data)) this.onFrame(frame); } catch { void this.close(); } }
+  private onFrame(frame: RawFrame) {
+    const r = frame.parsed;
+    if (!r || typeof r !== "object" || Array.isArray(r)) return; const response = r as Record<string, unknown>;
+    const secret = this.secret; if (!secret || response.type !== "response" || !Number.isSafeInteger(response.id) || response.version !== secret.protocolVersion || response.sessionId !== secret.sessionId) return;
+    const id = response.id as number; const pending = this.pending.get(id); if (!pending) return; clearTimeout(pending.timer); this.pending.delete(id);
+    if (secret.protocolVersion === 2) {
+      try {
+        const verified = verifyV2ResponseEnvelope(response, { token: secret.token, sessionId: secret.sessionId }, frame.rawText);
+        if (verified.error !== undefined) pending.reject(new Error(`Runtime bridge ${verified.error.code}.`));
+        else pending.resolve(verified.result);
+      } catch (error) { pending.reject(error as Error); }
+      return;
+    }
+    if (typeof response.error === "string") pending.reject(new Error(response.error)); else { try { pending.resolve(response.result); } catch (e) { pending.reject(e as Error); } }
   }
   private rejectOne(id: number, error: Error) { const p = this.pending.get(id); if (!p) return; clearTimeout(p.timer); this.pending.delete(id); p.reject(error); }
   private async queuedFileRequest<T>(id: number, request: object, deadline: number): Promise<T> {
@@ -98,7 +117,23 @@ export class RuntimeBridgeClient {
       await this.canonicalFileRoot(); await link(temp, final); const linked = await lstat(temp); if (!linked.isFile() || linked.isSymbolicLink() || linked.dev !== source.dev || linked.ino !== source.ino || linked.nlink < 1 || linked.nlink > 2) throw new Error("Runtime bridge request source identity changed.");
       await verifyPublishedRequest(final, linked); await unlink(temp);
       let delay = 5;
-      while (Date.now() < deadline) { if (this.closed) throw new Error("Runtime bridge closed."); await this.canonicalFileRoot(); const value = await readStableResponse(response); if (value) { if (value.type !== "response" || value.id !== id || value.version !== this.secret!.protocolVersion || value.sessionId !== this.secret!.sessionId) { await unlink(response).catch(() => {}); continue; } await unlink(response); if (typeof value.error === "string") throw new Error(value.error); return plainJson(value.result) as T; } await new Promise(r => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now())))); delay = Math.min(50, delay * 2); }
+      while (Date.now() < deadline) {
+        if (this.closed) throw new Error("Runtime bridge closed.");
+        await this.canonicalFileRoot();
+        const stable = await readStableResponse(response);
+        if (stable) {
+          if (stable.parsed.type !== "response" || stable.parsed.id !== id || stable.parsed.version !== this.secret!.protocolVersion || stable.parsed.sessionId !== this.secret!.sessionId) { await unlink(response).catch(() => {}); continue; }
+          await unlink(response);
+          if (this.secret!.protocolVersion === 2) {
+            const verified = verifyV2ResponseEnvelope(stable.parsed, { token: this.secret!.token, sessionId: this.secret!.sessionId }, stable.rawText);
+            if (verified.error !== undefined) throw new Error(`Runtime bridge ${verified.error.code}.`);
+            return plainJson(verified.result) as T;
+          }
+          if (typeof stable.parsed.error === "string") throw new Error(stable.parsed.error);
+          return plainJson(stable.parsed.result) as T;
+        }
+        await new Promise(r => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now())))); delay = Math.min(50, delay * 2);
+      }
       throw new Error("Runtime bridge request deadline exceeded.");
     } finally { if (handle) await handle.close().catch(() => {}); await unlink(temp).catch(() => {}); await unlink(final).catch(() => {}); await unlink(response).catch(() => {}); }
   }
@@ -120,13 +155,20 @@ export async function verifyPublishedRequest(path: string, source: Awaited<Retur
 function proof(token: string, label: string, session: string, version: number, ...fields: string[]) { return createHmac("sha256", token).update([label, session, String(version), ...fields].join("\n")).digest("hex"); }
 function fixedProof(actual: string, expected: string) { if (!/^[a-f0-9]{64}$/.test(actual)) return false; return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex")); }
 
-export async function readStableResponse(path: string): Promise<Record<string, unknown> | undefined> {
+/** Read a stable file response, returning both the parsed object and raw text for HMAC verification. */
+export async function readStableResponse(path: string): Promise<{ parsed: Record<string, unknown>; rawText: string } | undefined> {
   try {
     const before = await lstat(path); if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size <= 0 || before.size > MAX_JSON_BYTES || await realpath(path) !== resolve(path)) return undefined;
-    const handle = await open(path, "r"); try { const opened = await handle.stat(); if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1 || opened.size !== before.size) return undefined; const raw = Buffer.alloc(opened.size); const read = await handle.read(raw, 0, raw.length, 0); const after = await handle.stat(); if (read.bytesRead !== raw.length || after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) return undefined; try { const value = JSON.parse(raw.toString("utf8")); return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined; } catch { return undefined; } } finally { await handle.close(); }
+    const handle = await open(path, "r"); try { const opened = await handle.stat(); if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1 || opened.size !== before.size) return undefined; const raw = Buffer.alloc(opened.size); const read = await handle.read(raw, 0, raw.length, 0); const after = await handle.stat(); if (read.bytesRead !== raw.length || after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) return undefined; try { const rawText = raw.toString("utf8"); const value = JSON.parse(rawText); return value && typeof value === "object" && !Array.isArray(value) ? { parsed: value as Record<string, unknown>, rawText } : undefined; } catch { return undefined; } } finally { await handle.close(); }
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-function validateSecret(value: SecretConfig, sessionId: string) {
-  if (!value || value.sessionId !== sessionId || !/^[a-f0-9]{32}$/.test(value.sessionId) || typeof value.token !== "string" || Buffer.byteLength(value.token) < 32 || Buffer.byteLength(value.token) > 256 || value.protocolVersion !== 1 || !Number.isInteger(value.preferredPort) || value.preferredPort < 1 || value.preferredPort > 65535) throw new Error("Invalid runtime bridge config.");
+function validateSecret(value: SecretConfig, sessionId: string, config: BridgeLaunchConfig): void {
+  if (!value || (value.version !== 1 && value.version !== 2) || value.sessionId !== sessionId || !/^[a-f0-9]{32}$/.test(value.sessionId) || typeof value.token !== "string" || Buffer.byteLength(value.token) < 32 || Buffer.byteLength(value.token) > 256 || (value.protocolVersion !== 1 && value.protocolVersion !== 2) || !Number.isInteger(value.preferredPort) || value.preferredPort < 1 || value.preferredPort > 65535) throw new Error("Invalid runtime bridge config.");
+  if (value.version !== value.protocolVersion) throw new Error("Invalid runtime bridge config version.");
+  if (value.protocolVersion === 2) {
+    if (typeof value.addonFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.addonFingerprint)) throw new Error("Invalid runtime bridge addon fingerprint.");
+    validateRuntimeCapabilities(value.capabilities);
+    if (config.addonFingerprint !== undefined && value.addonFingerprint !== config.addonFingerprint) throw new Error("Runtime bridge addon fingerprint mismatch.");
+  }
 }

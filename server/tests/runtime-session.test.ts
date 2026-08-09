@@ -6,6 +6,7 @@ import { resolveConfig } from "../src/config.js";
 import { createRuntimeService } from "../src/index.js";
 import { ProcessRunner } from "../src/runtime/process.js";
 import { RuntimeBootstrap } from "../src/runtime/bootstrap.js";
+import { RUNTIME_ADDON_FINGERPRINT, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
 import { toToolError } from "../src/errors.js";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -662,7 +663,7 @@ describe("RuntimeSessionCoordinator", () => {
     const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockImplementation(async (_method, params: any) => {
       const sessionRootPath = join(userRoot, ".mcp", params.sessionId);
       await mkdir(sessionRootPath, { recursive: true });
-      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 1, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
+      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 2, addonFingerprint: RUNTIME_ADDON_FINGERPRINT, capabilities: RUNTIME_CAPABILITIES, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
     }) });
     const managed = processView();
     const stop = vi.fn()
@@ -676,12 +677,12 @@ describe("RuntimeSessionCoordinator", () => {
     const sessionRoot = await realpath(join(userRoot, ".mcp", session.id));
     const cleanup = vi.spyOn(bootstrap, "cleanup");
     await expect(service.stop(session.id)).rejects.toThrow("process tree proof unavailable");
-    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).resolves.toContain(session.id);
+    await expect(readFile(`${sessionRoot}/bridge-config-v2.json`, "utf8")).resolves.toContain(session.id);
     expect(cleanup).not.toHaveBeenCalled();
 
     await expect(service.stop(session.id)).resolves.toMatchObject({ forced: true });
     expect(cleanup).toHaveBeenCalledOnce();
-    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).rejects.toThrow();
+    await expect(readFile(`${sessionRoot}/bridge-config-v2.json`, "utf8")).rejects.toThrow();
     await rm(userRoot, { recursive: true, force: true });
   });
 
@@ -692,7 +693,7 @@ describe("RuntimeSessionCoordinator", () => {
       preparedSessionId = params.sessionId;
       const sessionRootPath = join(userRoot, ".mcp", preparedSessionId);
       await mkdir(sessionRootPath, { recursive: true });
-      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 1, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
+      return { userRoot, sessionRoot: await realpath(sessionRootPath), manifestVersion: 2, addonFingerprint: RUNTIME_ADDON_FINGERPRINT, capabilities: RUNTIME_CAPABILITIES, launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"), bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn" };
     }) });
     const managed = processView();
     const stop = vi.fn().mockRejectedValueOnce(new Error("connect cleanup proof unavailable")).mockResolvedValueOnce({ childId: "child", alreadyStopped: false, graceful: false, forced: true });
@@ -701,9 +702,9 @@ describe("RuntimeSessionCoordinator", () => {
     const service = createRuntimeService(config, {} as any, { runner: { start: vi.fn().mockResolvedValue(managed), stop, stopCurrent: vi.fn() } as any, bootstrap, runtimeClientFactory: () => client as any });
     await expect(service.launch("normal", {})).rejects.toThrow("safe async connect failure");
     const sessionRoot = await realpath(join(userRoot, ".mcp", preparedSessionId));
-    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).resolves.toContain(preparedSessionId);
+    await expect(readFile(`${sessionRoot}/bridge-config-v2.json`, "utf8")).resolves.toContain(preparedSessionId);
     await expect(service.stop(preparedSessionId)).resolves.toMatchObject({ forced: true });
-    await expect(readFile(`${sessionRoot}/bridge-config-v1.json`, "utf8")).rejects.toThrow();
+    await expect(readFile(`${sessionRoot}/bridge-config-v2.json`, "utf8")).rejects.toThrow();
     await rm(userRoot, { recursive: true, force: true });
   });
 

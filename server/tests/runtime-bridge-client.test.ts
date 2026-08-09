@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readStableResponse, RuntimeBridgeClient, verifyPublishedRequest } from "../src/runtime/bridge-client.js";
-import { encodeFrame, FrameDecoder, plainJson } from "../src/runtime/bridge-protocol.js";
+import { encodeFrame, FrameDecoder, plainJson, computeResponseProof } from "../src/runtime/bridge-protocol.js";
+import { computeAddonFingerprint, getRuntimeAddonDir, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
 import { MockRuntimeBridge } from "./mock-runtime-bridge.js";
 
 const roots: string[] = [];
@@ -18,6 +19,16 @@ async function fixture(port: number) {
   return { sessionId: SESSION, userRoot, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd", args: ["--script", "x", "--", "--mcp-runtime-config", configPath] } as const;
 }
 
+async function fixtureV2(port: number) {
+  const userRoot = await realpath(await mkdtemp(join(tmpdir(), "robogodot-runtime-v2-"))); roots.push(userRoot);
+  const sessionRoot = join(userRoot, ".mcp", SESSION); await mkdir(sessionRoot, { recursive: true });
+  const configPath = join(sessionRoot, "bridge-config-v2.json");
+  const addonFingerprint = await computeAddonFingerprint(getRuntimeAddonDir());
+  const capabilities = [...RUNTIME_CAPABILITIES];
+  await writeFile(configPath, JSON.stringify({ version: 2, protocolVersion: 2, sessionId: SESSION, token: TOKEN, preferredPort: port, addonFingerprint, capabilities }));
+  return { sessionId: SESSION, userRoot, sessionRoot, configPath, manifestVersion: 2, protocolVersion: 2, addonFingerprint, capabilities, launcherResource: "res://addons/godot_control_mcp/runtime/runtime_launcher.gd", bridgeResource: "res://addons/godot_control_mcp/runtime/bridge_manifest.gd", args: ["--script", "x", "--", "--mcp-runtime-config", configPath] } as const;
+}
+
 afterEach(async () => { await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 
 describe("runtime bridge protocol", () => {
@@ -29,7 +40,8 @@ describe("runtime bridge protocol", () => {
   it("decodes partial and coalesced bounded frames", () => {
     const decoder = new FrameDecoder(); const a = encodeFrame({ a: 1 }); const b = encodeFrame({ b: 2 });
     expect(decoder.push(a.subarray(0, 3))).toEqual([]);
-    expect(decoder.push(Buffer.concat([a.subarray(3), b]))).toEqual([{ a: 1 }, { b: 2 }]);
+    const coalesced = decoder.push(Buffer.concat([a.subarray(3), b]));
+    expect(coalesced.map(f => f.parsed)).toEqual([{ a: 1 }, { b: 2 }]);
     expect(() => new FrameDecoder().push(Buffer.from([0, 16, 0, 1]))).toThrow(/frame/i);
   });
 
@@ -74,6 +86,31 @@ describe("RuntimeBridgeClient", () => {
     const client = new RuntimeBridgeClient(); expect(await client.connect(await fixture(bridge.port))).toBe("socket");
     bridge.beforeResponse = request => [{ ...request, type: "response", id: request.id - 1, result: "stale" }, { ...request, type: "response", sessionId: "f".repeat(32), result: "wrong" }];
     await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
+    await client.close(); await bridge.close();
+  });
+
+  it("authenticates v2 request proofs and unwraps an authenticated response envelope", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2 });
+    const client = new RuntimeBridgeClient();
+    const config = await fixtureV2(bridge.port);
+    expect(await client.connect(config)).toBe("socket");
+    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
+    expect(bridge.requests).toHaveLength(1);
+    expect(bridge.requests[0]).toMatchObject({ version: 2, requestNonce: expect.stringMatching(/^[a-f0-9]{64}$/), requestProof: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    await client.close(); await bridge.close();
+  });
+
+  it("rejects a tampered v2 response payload even when the response arrives before a valid reply", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2 });
+    const client = new RuntimeBridgeClient();
+    const config = await fixtureV2(bridge.port);
+    await client.connect(config);
+    bridge.beforeResponse = request => {
+      const responseNonce = "c".repeat(64);
+      const original = { status: "ok", data: { ok: true } };
+      return [{ type: "response", version: 2, sessionId: SESSION, id: request.id, responseNonce, responseProof: computeResponseProof(TOKEN, SESSION, request.id, responseNonce, JSON.stringify(original)), result: { status: "ok", data: { ok: false } } }];
+    };
+    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).rejects.toThrow(/proof|auth/i);
     await client.close(); await bridge.close();
   });
 

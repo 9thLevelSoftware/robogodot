@@ -1,5 +1,6 @@
 extends Node
 
+const Manifest = preload("bridge_manifest.gd")
 const SceneBridge = preload("scene_bridge.gd")
 const InputBridge = preload("input_bridge.gd")
 const ScreenshotBridge = preload("screenshot_bridge.gd")
@@ -79,8 +80,8 @@ func _process_socket_message(parsed: Variant) -> void:
 	var id: int = int(parsed.id)
 	if id <= _last_id: return
 	_last_id = id
-	var response := {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "result":_dispatch(parsed.method, validated.params)}
-	if JSON.stringify(response).to_utf8_buffer().size() > MAX_JSON: response = {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "error":"response exceeds bound"}
+	var response := _response_success(id, _dispatch(parsed.method, validated.params))
+	if JSON.stringify(response).to_utf8_buffer().size() > MAX_JSON: response = _response_error(id, "internal_error", false)
 	_send_socket(response)
 
 func _send_socket(value: Dictionary) -> bool:
@@ -116,9 +117,9 @@ func _process_file(name: String) -> void:
 	if id <= _last_id: return
 	_last_id = id
 	var result := _dispatch(parsed.method, validated.params)
-	var response := {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "result":result}
+	var response := _response_success(id, result)
 	var text := JSON.stringify(response)
-	if text.to_utf8_buffer().size() > MAX_JSON: response = {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "error":"response exceeds bound"}; text = JSON.stringify(response)
+	if text.to_utf8_buffer().size() > MAX_JSON: response = _response_error(id, "internal_error", false); text = JSON.stringify(response)
 	var temp: String = config.sessionRoot.path_join(".resp-%d-%s.tmp" % [id, Crypto.new().generate_random_bytes(16).hex_encode()]); var final: String = config.sessionRoot.path_join("resp-%d.json" % id)
 	var response_file := FileAccess.open(temp, FileAccess.WRITE)
 	if response_file == null: return
@@ -130,10 +131,29 @@ func _validated_request(request: Dictionary) -> Dictionary:
 	var valid_id: bool = (id is int or id is float) and is_finite(float(id)) and float(id) == floor(float(id)) and id > 0 and id <= 9007199254740991.0
 	var method: Variant = request.get("method"); var nonce: Variant = request.get("requestNonce"); var params_json: Variant = request.get("paramsJson"); var supplied: Variant = request.get("requestProof")
 	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.screenshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
-	var expected := _proof("robogodot-request-v1", [str(int(id)), method, nonce, params_json])
+	var request_label := "robogodot-request-v2" if int(config.protocolVersion) == Manifest.PROTOCOL_VERSION else "robogodot-request-v1"
+	var expected := _proof(request_label, [str(int(id)), method, nonce, params_json])
 	if not _fixed_equal(supplied, expected): return {"ok":false}
 	var params: Variant = JSON.parse_string(params_json)
 	return {"ok":true, "params":params} if params is Dictionary else {"ok":false}
+
+func _response_success(id: int, data: Dictionary) -> Dictionary:
+	if int(config.protocolVersion) != Manifest.PROTOCOL_VERSION:
+		return {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "result":data}
+	var response_nonce := Crypto.new().generate_random_bytes(32).hex_encode()
+	var result := {"status":"ok", "data":data}
+	var response := {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "responseNonce":response_nonce, "result":result}
+	response["responseProof"] = _proof("robogodot-response-v2", [str(id), response_nonce, JSON.stringify(result)])
+	return response
+
+func _response_error(id: int, code: String, retryable: bool) -> Dictionary:
+	if int(config.protocolVersion) != Manifest.PROTOCOL_VERSION:
+		return {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "error":"response exceeds bound"}
+	var response_nonce := Crypto.new().generate_random_bytes(32).hex_encode()
+	var error := {"code":code, "retryable":retryable}
+	var response := {"type":"response", "version":config.protocolVersion, "sessionId":config.sessionId, "id":id, "responseNonce":response_nonce, "error":error}
+	response["responseProof"] = _proof("robogodot-response-v2", [str(id), response_nonce, JSON.stringify(error)])
+	return response
 
 func _dispatch(method: String, params: Dictionary) -> Dictionary:
 	match method:

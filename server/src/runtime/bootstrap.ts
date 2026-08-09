@@ -2,8 +2,18 @@ import { link, lstat, open, readdir, realpath, rename, rm, unlink } from "node:f
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactRuntimeError } from "../errors.js";
+import {
+  RUNTIME_CAPABILITIES,
+  RUNTIME_MANIFEST_VERSION,
+  RUNTIME_PROTOCOL_VERSION,
+  RUNTIME_ADDON_FINGERPRINT,
+  computeAddonFingerprint,
+  getRuntimeAddonDir,
+  validateRuntimeCapabilities,
+  type RuntimeCapability,
+} from "./contract.js";
 
-const MANIFEST_VERSION = 1;
+const V1_MANIFEST_VERSION = 1;
 const LAUNCHER_RESOURCE = "res://addons/godot_control_mcp/runtime/runtime_launcher.gd";
 const BRIDGE_RESOURCE = "res://addons/godot_control_mcp/runtime/bridge_manifest.gd";
 const SESSION_PATTERN = /^[a-f0-9]{32}$/;
@@ -11,7 +21,7 @@ const SESSION_PATTERN = /^[a-f0-9]{32}$/;
 export interface RuntimePrepareOptions {
   sessionId: string;
   token: string;
-  protocolVersion: number;
+  protocolVersion?: number;
   preferredPort: number;
   scene?: string;
 }
@@ -22,12 +32,24 @@ export interface BridgeLaunchConfig {
   readonly sessionRoot: string;
   readonly configPath: string;
   readonly manifestVersion: number;
+  readonly protocolVersion?: number;
+  readonly addonFingerprint?: string;
+  readonly capabilities?: readonly RuntimeCapability[];
   readonly launcherResource: typeof LAUNCHER_RESOURCE;
   readonly bridgeResource: typeof BRIDGE_RESOURCE;
   readonly args: readonly string[];
 }
 
-interface PrepareResponse { userRoot: string; sessionRoot: string; manifestVersion: number; launcherPath: string; bridgePath: string; scene: string }
+interface PrepareResponse {
+  userRoot: string;
+  sessionRoot: string;
+  manifestVersion: number;
+  launcherPath: string;
+  bridgePath: string;
+  scene: string;
+  addonFingerprint?: string;
+  capabilities?: readonly RuntimeCapability[];
+}
 interface Dependencies {
   publishConfig(path: string, contents: string): Promise<void>;
   beforeQuarantine?(approved: string, exact: string): void | Promise<void>;
@@ -47,23 +69,39 @@ export class RuntimeBootstrap {
   }
 
   async prepare(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
-    validateRequest(options);
-    try { return await this.prepareValidated(options); }
+    const normalized = { ...options, protocolVersion: options.protocolVersion ?? RUNTIME_PROTOCOL_VERSION };
+    validateRequest(normalized);
+    try { return await this.prepareValidated(normalized); }
     catch (error) { throw redactRuntimeError(error, [options.token]); }
   }
 
-  private async prepareValidated(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
+  private async prepareValidated(options: RuntimePrepareOptions & { protocolVersion: number }): Promise<BridgeLaunchConfig> {
+    const protocolVersion = options.protocolVersion;
+    const expectedManifestVersion = manifestVersionForProtocol(protocolVersion);
     const raw = await this.bridge.call<unknown>("runtime.prepare", { ...options }, { timeoutMs: 15_000, maxRequestBytes: 32_768 });
     try {
-      const response = parseResponse(raw);
-      if (response.manifestVersion !== MANIFEST_VERSION) throw new Error("Runtime bridge manifest version mismatch.");
+      const response = parseResponse(raw, protocolVersion);
+      if (response.manifestVersion !== expectedManifestVersion) throw new Error("Runtime bridge manifest version mismatch.");
       await verifyResource(response.launcherPath, join("addons", "godot_control_mcp", "runtime", "runtime_launcher.gd"), "launcher");
       await verifyResource(response.bridgePath, join("addons", "godot_control_mcp", "runtime", "bridge_manifest.gd"), "bridge manifest");
+      const contract = protocolVersion === RUNTIME_PROTOCOL_VERSION ? await verifyAddonContract(response) : undefined;
       const canonical = await canonicalSession(response, options.sessionId);
-      const configPath = join(canonical.sessionRoot, `bridge-config-v${MANIFEST_VERSION}.json`);
-      const contents = JSON.stringify({ version: MANIFEST_VERSION, sessionId: options.sessionId, token: options.token, protocolVersion: options.protocolVersion, preferredPort: options.preferredPort, scene: response.scene, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE });
+      const configPath = join(canonical.sessionRoot, `bridge-config-v${expectedManifestVersion}.json`);
+      const base = { version: expectedManifestVersion, sessionId: options.sessionId, token: options.token, protocolVersion, preferredPort: options.preferredPort, scene: response.scene, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE };
+      const contents = JSON.stringify(contract ? { ...base, addonFingerprint: contract.addonFingerprint, capabilities: contract.capabilities } : base);
       await this.publishConfig(configPath, contents);
-      return Object.freeze({ sessionId: options.sessionId, userRoot: canonical.userRoot, sessionRoot: canonical.sessionRoot, configPath, manifestVersion: MANIFEST_VERSION, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE, args: Object.freeze(["--script", LAUNCHER_RESOURCE, "--", "--mcp-runtime-config", configPath]) });
+      return Object.freeze({
+        sessionId: options.sessionId,
+        userRoot: canonical.userRoot,
+        sessionRoot: canonical.sessionRoot,
+        configPath,
+        manifestVersion: expectedManifestVersion,
+        protocolVersion,
+        ...(contract ? { addonFingerprint: contract.addonFingerprint, capabilities: contract.capabilities } : {}),
+        launcherResource: LAUNCHER_RESOURCE,
+        bridgeResource: BRIDGE_RESOURCE,
+        args: Object.freeze(["--script", LAUNCHER_RESOURCE, "--", "--mcp-runtime-config", configPath]),
+      });
     } catch (error) {
       if (!(error instanceof ConfigCollisionError)) await cleanupReturnedSession(raw, options.sessionId);
       throw error;
@@ -121,24 +159,44 @@ export class RuntimeBootstrap {
   }
 }
 
-function validateRequest(value: RuntimePrepareOptions): void {
+function validateRequest(value: RuntimePrepareOptions & { protocolVersion?: number }): void {
   if (!SESSION_PATTERN.test(value.sessionId)) throw new Error("Runtime session ID must be 32 lowercase hexadecimal bytes.");
   const tokenBytes = Buffer.byteLength(value.token, "utf8");
   if (tokenBytes < 32 || tokenBytes > 256) throw new Error("Runtime token must contain between 32 and 256 UTF-8 bytes.");
-  if (value.protocolVersion !== MANIFEST_VERSION) throw new Error("Unsupported runtime protocol version.");
+  const protocolVersion = value.protocolVersion ?? RUNTIME_PROTOCOL_VERSION;
+  if (protocolVersion !== V1_MANIFEST_VERSION && protocolVersion !== RUNTIME_PROTOCOL_VERSION) throw new Error("Unsupported runtime protocol version.");
   if (!Number.isInteger(value.preferredPort) || value.preferredPort < 1 || value.preferredPort > 65_535) throw new Error("Invalid runtime bridge port.");
   if (value.scene !== undefined && (!value.scene.startsWith("res://") || value.scene.includes("\\") || value.scene.split("/").some(part => part === ".." || part === "."))) throw new Error("Invalid runtime scene resource path.");
 }
 
-function parseResponse(value: unknown): PrepareResponse {
+function manifestVersionForProtocol(protocolVersion: number): number {
+  if (protocolVersion === RUNTIME_PROTOCOL_VERSION) return RUNTIME_MANIFEST_VERSION;
+  if (protocolVersion === V1_MANIFEST_VERSION) return V1_MANIFEST_VERSION;
+  throw new Error("Unsupported runtime protocol version.");
+}
+
+function parseResponse(value: unknown, protocolVersion: number): PrepareResponse {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid runtime.prepare response.");
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record).sort();
-  const expected = ["bridgePath", "launcherPath", "manifestVersion", "scene", "sessionRoot", "userRoot"];
+  const expected = protocolVersion === RUNTIME_PROTOCOL_VERSION
+    ? ["addonFingerprint", "bridgePath", "capabilities", "launcherPath", "manifestVersion", "scene", "sessionRoot", "userRoot"]
+    : ["bridgePath", "launcherPath", "manifestVersion", "scene", "sessionRoot", "userRoot"];
   if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) throw new Error("Invalid runtime.prepare response fields.");
   if (typeof record.userRoot !== "string" || typeof record.sessionRoot !== "string" || typeof record.launcherPath !== "string" || typeof record.bridgePath !== "string" || typeof record.scene !== "string" || !record.scene.startsWith("res://") || !Number.isInteger(record.manifestVersion)) throw new Error("Invalid runtime.prepare response values.");
   if (![record.userRoot, record.sessionRoot, record.launcherPath, record.bridgePath].every(isAbsolute)) throw new Error("Invalid runtime.prepare response paths.");
+  if (protocolVersion === RUNTIME_PROTOCOL_VERSION) {
+    if (typeof record.addonFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(record.addonFingerprint)) throw new Error("Invalid runtime addon fingerprint.");
+    validateRuntimeCapabilities(record.capabilities);
+  }
   return record as unknown as PrepareResponse;
+}
+
+async function verifyAddonContract(response: PrepareResponse): Promise<{ addonFingerprint: string; capabilities: readonly RuntimeCapability[] }> {
+  const computed = await computeAddonFingerprint(getRuntimeAddonDir());
+  if (computed !== RUNTIME_ADDON_FINGERPRINT || response.addonFingerprint !== computed) throw new Error("Runtime addon fingerprint mismatch.");
+  validateRuntimeCapabilities(response.capabilities);
+  return { addonFingerprint: computed, capabilities: [...RUNTIME_CAPABILITIES] };
 }
 
 async function canonicalSession(response: PrepareResponse, sessionId: string): Promise<{ userRoot: string; sessionRoot: string }> {

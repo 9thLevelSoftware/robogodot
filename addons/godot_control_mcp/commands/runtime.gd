@@ -29,7 +29,7 @@ static func prepare(params: Dictionary) -> Dictionary:
 	var session := Compat.create_runtime_session(session_id)
 	if not session.ok: return _failure(session.hint)
 	_owned_sessions.append(session_id)
-	return {"ok":true, "result":{"userRoot":session.user_root, "sessionRoot":session.session_root, "manifestVersion":Manifest.MANIFEST_VERSION, "launcherPath":resources.launcher_path, "bridgePath":resources.bridge_path, "scene":canonical_scene}}
+	return {"ok":true, "result":{"userRoot":session.user_root, "sessionRoot":session.session_root, "manifestVersion":Manifest.MANIFEST_VERSION, "launcherPath":resources.launcher_path, "bridgePath":resources.bridge_path, "scene":canonical_scene, "addonFingerprint":Manifest.ADDON_FINGERPRINT, "capabilities":Manifest.CAPABILITIES}}
 
 static func _integer_variant(value: Variant) -> bool:
 	return (value is int or value is float) and is_finite(float(value)) and floorf(float(value)) == float(value)
