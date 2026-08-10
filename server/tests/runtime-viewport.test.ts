@@ -24,6 +24,7 @@ const screenshot = (viewportPath = "SubViewport", afterRenderFrames = 1) => ({
   viewportPath,
   activeCamera: viewportPath === "SubViewport" ? "SubViewport/Camera3D" : "Camera3D",
   afterRenderFrames,
+  renderFrame: 100,
 });
 
 async function harness(runtime: any) {

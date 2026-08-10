@@ -17,6 +17,7 @@
 #define ARG_COUNT 10
 #define COPY_BUFFER_SIZE (64U * 1024U)
 #define MAX_ENTRIES 1000000U
+#define MAX_TOTAL_BYTES (512ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     char *name;
@@ -266,7 +267,7 @@ static int ensure_directory_identity(int descriptor, const struct stat *expected
     return 0;
 }
 
-static int copy_file_bytes(int source_fd, int destination_fd) {
+static int copy_file_bytes(int source_fd, int destination_fd, uint64_t *total_bytes) {
     unsigned char buffer[COPY_BUFFER_SIZE];
     for (;;) {
         ssize_t read_count = read(source_fd, buffer, sizeof(buffer));
@@ -275,6 +276,7 @@ static int copy_file_bytes(int source_fd, int destination_fd) {
             if (errno == EINTR) continue;
             return fail_errno("read source file");
         }
+        if ((uint64_t)read_count > MAX_TOTAL_BYTES - *total_bytes) return fail_message("source tree exceeds total byte limit");
         ssize_t written = 0;
         while (written < read_count) {
             ssize_t write_count = write(destination_fd, buffer + written, (size_t)(read_count - written));
@@ -285,10 +287,11 @@ static int copy_file_bytes(int source_fd, int destination_fd) {
             if (write_count == 0) return fail_message("staged file write made no progress");
             written += write_count;
         }
+        *total_bytes += (uint64_t)read_count;
     }
 }
 
-static int copy_file_at(int source_directory_fd, int destination_directory_fd, const entry_t *expected) {
+static int copy_file_at(int source_directory_fd, int destination_directory_fd, const entry_t *expected, uint64_t *total_bytes) {
     int source_fd = openat(source_directory_fd, expected->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (source_fd < 0) return fail_errno("open source file");
     struct stat source_stat;
@@ -311,7 +314,7 @@ static int copy_file_at(int source_directory_fd, int destination_directory_fd, c
     }
     int result = 0;
     if (fchmod(destination_fd, 0600) != 0) result = fail_errno("set staged file mode");
-    if (result == 0) result = copy_file_bytes(source_fd, destination_fd);
+    if (result == 0) result = copy_file_bytes(source_fd, destination_fd, total_bytes);
     struct stat final_source_stat;
     if (result == 0 && fstat(source_fd, &final_source_stat) != 0) result = fail_errno("final stat source file");
     if (result == 0 && ((uint64_t)final_source_stat.st_dev != (uint64_t)expected->st.st_dev || (uint64_t)final_source_stat.st_ino != (uint64_t)expected->st.st_ino || !S_ISREG(final_source_stat.st_mode))) result = fail_message("source file identity changed during copy");
@@ -327,9 +330,9 @@ static int copy_file_at(int source_directory_fd, int destination_directory_fd, c
     return result;
 }
 
-static int copy_directory_at(int source_directory_fd, int destination_directory_fd);
+static int copy_directory_at(int source_directory_fd, int destination_directory_fd, uint64_t *total_bytes);
 
-static int copy_directory_entry(int source_directory_fd, int destination_directory_fd, const entry_t *expected) {
+static int copy_directory_entry(int source_directory_fd, int destination_directory_fd, const entry_t *expected, uint64_t *total_bytes) {
     int source_fd = openat(source_directory_fd, expected->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (source_fd < 0) return fail_errno("open source directory");
     if (ensure_directory_identity(source_fd, &expected->st) != 0) {
@@ -351,7 +354,7 @@ static int copy_directory_entry(int source_directory_fd, int destination_directo
     }
     int result = 0;
     if (fchmod(destination_fd, 0700) != 0) result = fail_errno("set staged directory mode");
-    if (result == 0) result = copy_directory_at(source_fd, destination_fd);
+    if (result == 0) result = copy_directory_at(source_fd, destination_fd, total_bytes);
     int saved = errno;
     if (close(destination_fd) != 0 && result == 0) {
         errno = saved;
@@ -364,7 +367,7 @@ static int copy_directory_entry(int source_directory_fd, int destination_directo
     return result;
 }
 
-static int copy_directory_at(int source_directory_fd, int destination_directory_fd) {
+static int copy_directory_at(int source_directory_fd, int destination_directory_fd, uint64_t *total_bytes) {
     entry_list_t before = {0};
     entry_list_t after = {0};
     if (ensure_directory_identity(source_directory_fd, NULL) != 0) {
@@ -374,8 +377,8 @@ static int copy_directory_at(int source_directory_fd, int destination_directory_
     if (snapshot_directory(source_directory_fd, &before) != 0) goto failed;
     for (size_t i = 0; i < before.count; i++) {
         int result = S_ISDIR(before.items[i].st.st_mode)
-            ? copy_directory_entry(source_directory_fd, destination_directory_fd, &before.items[i])
-            : copy_file_at(source_directory_fd, destination_directory_fd, &before.items[i]);
+            ? copy_directory_entry(source_directory_fd, destination_directory_fd, &before.items[i], total_bytes)
+            : copy_file_at(source_directory_fd, destination_directory_fd, &before.items[i], total_bytes);
         if (result != 0) goto failed;
     }
     if (snapshot_directory(source_directory_fd, &after) != 0) goto failed;
@@ -518,6 +521,7 @@ static int run_copy(const char *source_root_path, const char *stage_project_path
     char *stage_parent_path = NULL;
     char *stage_name = NULL;
     int result = -1;
+    uint64_t total_bytes = 0;
 
     source_root_fd = open_absolute_directory(source_root_path);
     if (source_root_fd < 0) goto cleanup;
@@ -554,7 +558,7 @@ static int run_copy(const char *source_root_path, const char *stage_project_path
         goto cleanup;
     }
     if (ensure_destination_empty(stage_project_fd) != 0) goto cleanup;
-    if (copy_directory_at(source_root_fd, stage_project_fd) != 0) goto cleanup;
+    if (copy_directory_at(source_root_fd, stage_project_fd, &total_bytes) != 0) goto cleanup;
     if (create_runtime_metadata_directory(stage_project_fd) != 0) goto cleanup;
     if (verify_source_root_path(source_root_path, source_root_identity, source_project_identity) != 0) goto cleanup;
     if (verify_stage_destination_path(stage_project_path, stage_parent_identity, stage_project_identity) != 0) goto cleanup;

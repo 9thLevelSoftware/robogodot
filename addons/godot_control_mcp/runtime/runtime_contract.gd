@@ -2,7 +2,7 @@ extends RefCounted
 
 const MANIFEST_VERSION := 2
 const PROTOCOL_VERSION := 2
-const ADDON_FINGERPRINT := "8b4d32e190a9f8b13d0cf315fe58402e12425f8f2c8324ced198e61bdf40d3ef"
+const ADDON_FINGERPRINT := "8ba0d60e268e537a8bca0cbee8ebba9f72290236152e97d164240c5c22dfde26"
 const SUPPORTED_VERSIONS: Array[Dictionary] = [
 	{"major": 4, "minor": 6, "patch": 2},
 	{"major": 4, "minor": 7, "patchRange": [0, 99]},

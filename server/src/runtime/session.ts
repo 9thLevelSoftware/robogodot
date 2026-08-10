@@ -175,6 +175,7 @@ export class RuntimeSessionCoordinator {
     catch { throw invalidBridge(); }
     validateEngineCompatibility(health);
     await this.bridgeRequest(sessionId, "runtime.scene_tree", { maxDepth: 1 });
+    await this.snapshot(sessionId, [{ path: ".", fields: ["position"] }]);
     return health;
   }
 
@@ -291,7 +292,7 @@ export class RuntimeSessionCoordinator {
     };
     const raw = await this.bridgeRequest(sessionId, "runtime.screenshot", params);
     const path = ownString(raw, "path", 4096); if (ownString(raw, "format", 16) !== "png") throw screenshotError();
-    const claimedWidth = ownInteger(raw, "width", 1, 0x7fffffff); const claimedHeight = ownInteger(raw, "height", 1, 0x7fffffff); const claimedBytes = ownInteger(raw, "bytes", 1, 16 * 1024 * 1024);
+    const claimedWidth = ownInteger(raw, "width", 1, 0x7fffffff); const claimedHeight = ownInteger(raw, "height", 1, 0x7fffffff); const claimedBytes = ownInteger(raw, "bytes", 1, 16 * 1024 * 1024); const renderFrame = ownInteger(raw, "renderFrame", 0, Number.MAX_SAFE_INTEGER);
     const viewport = validateRuntimeViewportPath(ownString(raw, "viewportPath", 1024));
     if (viewportPath !== undefined && viewport !== viewportPath) throw invalidBridge();
     const activeCamera = optionalOwn(raw, "activeCamera");
@@ -307,7 +308,7 @@ export class RuntimeSessionCoordinator {
     try { const opened = await handle.stat(); if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1 || opened.size !== before.size) throw screenshotError(); bytes = Buffer.alloc(opened.size); const read = await handle.read(bytes, 0, bytes.length, 0); const after = await handle.stat(); if (read.bytesRead !== bytes.length || after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw screenshotError(); } finally { await handle.close(); }
     if (!bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || bytes.toString("ascii", 12, 16) !== "IHDR") throw screenshotError();
     const width = bytes.readUInt32BE(16); const height = bytes.readUInt32BE(20); if (width !== claimedWidth || height !== claimedHeight || width === 0 || height === 0) throw screenshotError();
-    return Object.freeze({ sessionId, path: contained.split(sep).join("/"), absolutePath, width, height, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), format: "png" as const, viewportPath: viewport, ...(activeCamera === undefined ? {} : { activeCamera }) });
+    return Object.freeze({ sessionId, path: contained.split(sep).join("/"), absolutePath, width, height, bytes: bytes.length, renderFrame, sha256: createHash("sha256").update(bytes).digest("hex"), format: "png" as const, viewportPath: viewport, ...(activeCamera === undefined ? {} : { activeCamera }) });
     } catch (error) { if (error instanceof GodotMcpError) throw error; throw screenshotError(); }
   }
 

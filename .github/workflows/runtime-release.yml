@@ -53,6 +53,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # Godot 4.7.x is tested locally through GODOT_PATH; add hosted coverage for it here when pinned.
+        # TODO: add CI-based Godot 4.6.2 coverage to the engine matrix.
         godot: ['4.6.2']
     env:
       GODOT_PROJECT_PATH: ${{ github.workspace }}/tests/fixtures/godot_project

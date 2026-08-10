@@ -40,7 +40,7 @@ func publish_image(image: Image, shots_dir: String, name: String) -> Dictionary:
 	if write_error != OK or FileAccess.get_size(temp) != png.size() or FileAccess.file_exists(path) or DirAccess.rename_absolute(temp, path) != OK:
 		DirAccess.remove_absolute(temp); return {"error":"screenshot publication failed"}
 	if not FileAccess.file_exists(path) or FileAccess.get_size(path) != png.size(): DirAccess.remove_absolute(path); return {"error":"screenshot verification failed"}
-	return {"path":path, "format":"png", "width":image.get_width(), "height":image.get_height(), "bytes":png.size()}
+	return {"path":path, "format":"png", "width":image.get_width(), "height":image.get_height(), "bytes":png.size(), "renderFrame":Engine.get_frames_drawn()}
 
 func _after_render_frames(value: Variant) -> int:
 	if not (value is int or value is float): return -1
