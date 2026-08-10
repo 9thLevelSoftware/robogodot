@@ -1,4 +1,4 @@
-import { link, lstat, open, readdir, realpath, rename, rm, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactRuntimeError } from "../errors.js";
@@ -17,6 +17,15 @@ const V1_MANIFEST_VERSION = 1;
 const LAUNCHER_RESOURCE = "res://addons/godot_control_mcp/runtime/runtime_launcher.gd";
 const BRIDGE_RESOURCE = "res://addons/godot_control_mcp/runtime/bridge_manifest.gd";
 const SESSION_PATTERN = /^[a-f0-9]{32}$/;
+
+export type RuntimeSocketHandshakePhase = "before_peer_auth" | "connected" | "peer_responded" | "authenticated";
+
+/** Socket fallback is deliberately limited to an unavailable loopback endpoint before any peer response. */
+export function isRuntimeSocketFallbackEligible(error: unknown, phase: RuntimeSocketHandshakePhase): boolean {
+  if (phase !== "before_peer_auth") return false;
+  const code = error && typeof error === "object" && typeof (error as Record<string, unknown>).code === "string" ? (error as Record<string, string>).code : undefined;
+  return code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "ENETDOWN" || code === "EADDRNOTAVAIL";
+}
 
 export interface RuntimePrepareOptions {
   sessionId: string;
@@ -54,6 +63,8 @@ interface Dependencies {
   publishConfig(path: string, contents: string): Promise<void>;
   beforeQuarantine?(approved: string, exact: string): void | Promise<void>;
   removeQuarantine?(path: string): Promise<void>;
+  now?(): number;
+  isProcessAlive?(pid: number, startIdentity: unknown): Promise<boolean>;
 }
 interface BootstrapBridge { call<T>(method: string, params?: unknown, options?: { timeoutMs?: number; maxRequestBytes?: number }): Promise<T> }
 
@@ -61,11 +72,15 @@ export class RuntimeBootstrap {
   private readonly publishConfig: Dependencies["publishConfig"];
   private readonly beforeQuarantine: NonNullable<Dependencies["beforeQuarantine"]>;
   private readonly removeQuarantine: NonNullable<Dependencies["removeQuarantine"]>;
+  private readonly now: () => number;
+  private readonly isProcessAlive: NonNullable<Dependencies["isProcessAlive"]>;
   private readonly quarantineIdentities = new Map<string, { dev: number; ino: number }>();
   constructor(private readonly bridge: BootstrapBridge, dependencies: Partial<Dependencies> = {}) {
     this.publishConfig = dependencies.publishConfig ?? publishConfigAtomic;
     this.beforeQuarantine = dependencies.beforeQuarantine ?? (() => undefined);
     this.removeQuarantine = dependencies.removeQuarantine ?? (path => rm(path, { recursive: true, force: true }));
+    this.now = dependencies.now ?? (() => Date.now());
+    this.isProcessAlive = dependencies.isProcessAlive ?? defaultIsProcessAlive;
   }
 
   async prepare(options: RuntimePrepareOptions): Promise<BridgeLaunchConfig> {
@@ -86,6 +101,8 @@ export class RuntimeBootstrap {
       await verifyResource(response.bridgePath, join("addons", "godot_control_mcp", "runtime", "bridge_manifest.gd"), "bridge manifest");
       const contract = protocolVersion === RUNTIME_PROTOCOL_VERSION ? await verifyAddonContract(response) : undefined;
       const canonical = await canonicalSession(response, options.sessionId);
+      const reconciled = await this.reconcileStaleSession(canonical.userRoot, canonical.sessionRoot, options.sessionId);
+      if (reconciled) await mkdir(canonical.sessionRoot, { recursive: true, mode: 0o700 });
       const configPath = join(canonical.sessionRoot, `bridge-config-v${expectedManifestVersion}.json`);
       const base = { version: expectedManifestVersion, sessionId: options.sessionId, token: options.token, protocolVersion, preferredPort: options.preferredPort, scene: response.scene, launcherResource: LAUNCHER_RESOURCE, bridgeResource: BRIDGE_RESOURCE };
       const contents = JSON.stringify(contract ? { ...base, addonFingerprint: contract.addonFingerprint, capabilities: contract.capabilities } : base);
@@ -106,6 +123,36 @@ export class RuntimeBootstrap {
       if (!(error instanceof ConfigCollisionError)) await cleanupReturnedSession(raw, options.sessionId);
       throw error;
     }
+  }
+
+  private async reconcileStaleSession(userRoot: string, sessionRoot: string, sessionId: string): Promise<boolean> {
+    const approved = resolve(userRoot, ".mcp");
+    const exact = resolve(approved, sessionId);
+    if (resolve(sessionRoot) !== exact || !contained(approved, exact)) return false;
+    const ownerNames = [".owner.json", "owner.json", "runtime-owner.json"];
+    const owners: string[] = [];
+    for (const name of ownerNames) {
+      try { await lstat(join(exact, name)); owners.push(name); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false; }
+    }
+    if (owners.length !== 1) return false;
+    const ownerPath = join(exact, owners[0]!);
+    let ownerStat;
+    try {
+      ownerStat = await lstat(ownerPath);
+      if (!ownerStat.isFile() || ownerStat.isSymbolicLink() || ownerStat.nlink !== 1 || await realpath(ownerPath) !== ownerPath || ownerStat.size <= 0 || ownerStat.size > 8192) return false;
+      const owner = JSON.parse(await readFile(ownerPath, "utf8")) as Record<string, unknown>;
+      const startIdentity = owner.startIdentity;
+      if (!owner || Array.isArray(owner) || owner.sessionId !== sessionId || !Number.isSafeInteger(owner.pid) || (owner.pid as number) < 1 || !Number.isSafeInteger(owner.expiresAt) || (owner.expiresAt as number) > this.now() || !validStartIdentity(startIdentity)) return false;
+      if (await this.isProcessAlive(owner.pid as number, startIdentity)) return false;
+    } catch { return false; }
+    try {
+      await this.beforeQuarantine(approved, exact);
+      const current = await lstat(ownerPath);
+      if (current.dev !== ownerStat.dev || current.ino !== ownerStat.ino || current.nlink !== 1 || await realpath(ownerPath) !== ownerPath) return false;
+      await quarantineAndRemove(approved, exact);
+      return true;
+    } catch { return false; }
   }
 
   async cleanup(config: BridgeLaunchConfig): Promise<void> {
@@ -208,6 +255,18 @@ async function canonicalSession(response: PrepareResponse, sessionId: string): P
   const exact = join(approvedRoot, sessionId);
   if (sessionRoot !== exact || !contained(approvedRoot, sessionRoot)) throw new Error("Runtime session canonical containment check failed.");
   return { userRoot, sessionRoot };
+}
+
+function validStartIdentity(value: unknown): boolean {
+  if (typeof value === "string") return value.length > 0 && value.length <= 256;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.length <= 16 && keys.every(key => key.length > 0 && key.length <= 64);
+}
+
+async function defaultIsProcessAlive(pid: number, _startIdentity: unknown): Promise<boolean> {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 
 function contained(parent: string, child: string): boolean {

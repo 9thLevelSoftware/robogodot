@@ -11,7 +11,10 @@ import { validateHealthResponse, type RuntimeHealthResponse } from "./contract.j
 export type RuntimeMode = "normal" | "debug";
 export type RuntimeSessionState = "idle" | "starting" | "running" | "debug_ready" | "stopping" | "failed";
 export interface RuntimeLifecycle { close(): void | Promise<void> }
-export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number): Promise<T> }
+export interface RuntimeBridgeAttachment extends RuntimeLifecycle {
+  request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number, options?: { readonly operation?: "read" | "wait" | "mutating"; readonly signal?: AbortSignal }): Promise<T>;
+  cancelPending?(reason?: Error): void | Promise<void>;
+}
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
 export interface RuntimeSnapshotNodeInput { readonly path: string; readonly fields: readonly string[] }
 export interface RuntimeViewport { readonly path: string; readonly width: number; readonly height: number; readonly renderTargetEnabled: boolean; readonly activeCamera?: string }
@@ -580,9 +583,22 @@ export class RuntimeSessionCoordinator {
   private startMonitor(owned: OwnedSession): void {
     this.stopMonitor();
     this.monitor = setInterval(() => {
-      if (this.owned === owned && owned.process && !owned.process.running && !this.stopWork) { owned.state = "failed"; this.stopMonitor(); }
+      if (this.owned === owned && owned.process && !owned.process.running && !this.stopWork) {
+        owned.state = "failed";
+        this.stopMonitor();
+        owned.diagnostics.push({ severity: "error", component: "process", operation: "monitor", code: "natural_exit" });
+        if (!(owned.lateCleanupPending && owned.lateCleanupPhase === "connect")) void this.cleanupAfterNaturalExit(owned);
+      }
     }, this.monitorMs);
     this.monitor.unref?.();
+  }
+
+  private async cleanupAfterNaturalExit(owned: OwnedSession): Promise<void> {
+    const failures: unknown[] = [];
+    const dapClosed = await cleanup(owned.dap, failures, value => redactRuntimeError(value, [owned.secret]));
+    if (dapClosed) owned.dap = undefined;
+    await this.cleanupBridge(owned, failures);
+    if (failures.length > 0) owned.diagnostics.push({ severity: "error", component: "session", operation: "natural_exit_cleanup", code: "cleanup_failed" });
   }
 
   private stopMonitor(): void { if (this.monitor) clearInterval(this.monitor); this.monitor = undefined; }
@@ -604,7 +620,10 @@ export class RuntimeSessionCoordinator {
       return Promise.resolve();
     }
     if (!cleanup.inFlight) {
-      const inFlight = Promise.resolve().then(() => cleanup.resource.close()).then(() => {
+      const inFlight = Promise.resolve().then(async () => {
+        try { await cleanup.resource.cancelPending?.(new Error("Runtime session stopping.")); } catch { /* cancellation is advisory; close remains mandatory */ }
+        await cleanup.resource.close();
+      }).then(() => {
         cleanup.closed = true;
         if (owned.bridge === cleanup) {
           owned.bridge = undefined;

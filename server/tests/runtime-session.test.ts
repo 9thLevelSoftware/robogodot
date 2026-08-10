@@ -654,8 +654,8 @@ describe("RuntimeSessionCoordinator", () => {
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, monitorMs: 10 }); const session = await coordinator.launch("debug", options);
     coordinator.attachBridge(session.id, { close: async () => { order.push("bridge"); } }); coordinator.attachDap(session.id, { close: async () => { order.push("dap"); } });
     Reflect.defineProperty(managed, "running", { value: false }); Reflect.defineProperty(managed, "exit", { value: { code: 7, signal: null, at: 101 } });
-    await vi.advanceTimersByTimeAsync(10); const raced = coordinator.stop(session.id); await expect(raced).resolves.toMatchObject({ sessionId: session.id, exit: { code: 7 } });
-    expect(order).toEqual(["process", "dap", "bridge"]); expect(await coordinator.stop(session.id)).toEqual(await raced); vi.useRealTimers();
+    await vi.advanceTimersByTimeAsync(10); await vi.waitFor(() => expect(order).toEqual(["dap", "bridge"])); const raced = coordinator.stop(session.id); await expect(raced).resolves.toMatchObject({ sessionId: session.id, exit: { code: 7 } });
+    expect(order).toEqual(["dap", "bridge", "process"]); expect(await coordinator.stop(session.id)).toEqual(await raced); vi.useRealTimers();
   });
 
   it("cleans attached starting seams in order, aggregates cleanup errors, and retains unconfirmed ownership", async () => {
@@ -1036,5 +1036,74 @@ describe("RuntimeSessionCoordinator", () => {
       expect(closeReturned).toHaveBeenCalledOnce();
       expect(coordinator.state).toBe("idle");
     } finally { vi.useRealTimers(); }
+  });
+
+  it("reconciles only an expired canonical owner whose recorded process is proven dead", async () => {
+    const userRoot = await realpath(await mkdtemp(join(tmpdir(), "robogodot-runtime-reconcile-")));
+    const sessionId = "a".repeat(32); const sessionRoot = join(userRoot, ".mcp", sessionId); await mkdir(sessionRoot, { recursive: true });
+    await writeFile(join(sessionRoot, ".owner.json"), JSON.stringify({ sessionId, pid: 987654, expiresAt: 900, startIdentity: { startedAt: 1 } }));
+    const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockResolvedValue({
+      userRoot, sessionRoot: await realpath(sessionRoot), manifestVersion: 1,
+      launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"),
+      bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn",
+    }) }, { now: () => 1000, isProcessAlive: vi.fn().mockResolvedValue(false) });
+    const config = await bootstrap.prepare({ sessionId, token: "t".repeat(64), protocolVersion: 1, preferredPort: 9301, scene: "res://main.tscn" });
+    await expect(readFile(config.configPath, "utf8")).resolves.toContain(sessionId);
+    await expect(readFile(join(sessionRoot, ".owner.json"), "utf8")).rejects.toThrow();
+    await bootstrap.cleanup(config);
+    await rm(userRoot, { recursive: true, force: true });
+  });
+
+  it("retains an active or mismatched owner instead of reconciling it", async () => {
+    const userRoot = await realpath(await mkdtemp(join(tmpdir(), "robogodot-runtime-owner-")));
+    const sessionId = "b".repeat(32); const sessionRoot = join(userRoot, ".mcp", sessionId); await mkdir(sessionRoot, { recursive: true });
+    const ownerPath = join(sessionRoot, ".owner.json"); await writeFile(ownerPath, JSON.stringify({ sessionId, pid: 987654, expiresAt: 900, startIdentity: "start" }));
+    const bootstrap = new RuntimeBootstrap({ call: vi.fn().mockResolvedValue({
+      userRoot, sessionRoot: await realpath(sessionRoot), manifestVersion: 1,
+      launcherPath: resolve("../addons/godot_control_mcp/runtime/runtime_launcher.gd"),
+      bridgePath: resolve("../addons/godot_control_mcp/runtime/bridge_manifest.gd"), scene: "res://main.tscn",
+    }) }, { now: () => 1000, isProcessAlive: vi.fn().mockResolvedValue(true) });
+    const config = await bootstrap.prepare({ sessionId, token: "t".repeat(64), protocolVersion: 1, preferredPort: 9302, scene: "res://main.tscn" });
+    await expect(readFile(ownerPath, "utf8")).resolves.toContain(sessionId);
+    await bootstrap.cleanup(config);
+    await rm(userRoot, { recursive: true, force: true });
+  });
+
+  it("cancels bridge work before closing the bridge during session stop", async () => {
+    let rejectRequest!: (error: Error) => void;
+    const pendingRequest = new Promise<unknown>((_, reject) => { rejectRequest = reject; });
+    const managed = processView();
+    const order: string[] = [];
+    const bridge = {
+      request: vi.fn().mockReturnValue(pendingRequest),
+      cancelPending: vi.fn().mockImplementation(() => { order.push("cancel"); rejectRequest(new Error("Runtime session stopping.")); }),
+      close: vi.fn().mockImplementation(() => { order.push("close"); }),
+    };
+    const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }) };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "p".repeat(32) });
+    const session = await coordinator.launch("normal", options);
+    coordinator.attachBridge(session.id, bridge as any);
+    const request = coordinator.waitPhysics(session.id, 1); void request.catch(() => undefined);
+    await vi.waitFor(() => expect(bridge.request).toHaveBeenCalledOnce());
+    await coordinator.stop(session.id);
+    expect(order).toEqual(["cancel", "close"]);
+    await expect(request).rejects.toThrow(/stopping|bridge/i);
+  });
+
+  it("closes attached bridge and DAP on natural child exit while retaining bounded diagnostics", async () => {
+    const managed = processView();
+    const bridgeClose = vi.fn().mockResolvedValue(undefined);
+    const dapClose = vi.fn().mockResolvedValue(undefined);
+    const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }) };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, monitorMs: 5, sessionId: () => "q".repeat(32) });
+    const session = await coordinator.launch("normal", options);
+    coordinator.attachBridge(session.id, { request: vi.fn(), close: bridgeClose } as any);
+    coordinator.attachDap(session.id, { close: dapClose } as any);
+    Reflect.defineProperty(managed, "running", { value: false });
+    await vi.waitFor(() => expect(coordinator.state).toBe("failed"));
+    await vi.waitFor(() => expect(bridgeClose).toHaveBeenCalledOnce());
+    expect(dapClose).toHaveBeenCalledOnce();
+    expect(coordinator.diagnostics(session.id, 0, 10).events).toEqual(expect.arrayContaining([expect.objectContaining({ component: "process", code: "natural_exit" })]));
+    await coordinator.stop(session.id);
   });
 });

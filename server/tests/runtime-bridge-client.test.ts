@@ -1,10 +1,11 @@
-import { link, lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readStableResponse, RuntimeBridgeClient, verifyPublishedRequest } from "../src/runtime/bridge-client.js";
 import { encodeFrame, FrameDecoder, plainJson, computeResponseProof } from "../src/runtime/bridge-protocol.js";
 import { computeAddonFingerprint, getRuntimeAddonDir, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
+import { isRuntimeSocketFallbackEligible } from "../src/runtime/bootstrap.js";
 import { MockRuntimeBridge } from "./mock-runtime-bridge.js";
 
 const roots: string[] = [];
@@ -50,6 +51,15 @@ describe("runtime bridge protocol", () => {
     const oversized = Buffer.alloc(4); oversized.writeUInt32BE(1024 * 1024 + 1); expect(() => new FrameDecoder().push(oversized)).toThrow(/length/i);
     const utf8 = Buffer.from([0, 0, 0, 3, 0x22, 0xff, 0x22]); expect(() => new FrameDecoder().push(utf8)).toThrow();
     expect(() => new FrameDecoder().push(Buffer.alloc(2 * 1024 * 1024 + 1))).toThrow(/buffer/i);
+  });
+
+  it("classifies only pre-auth loopback unavailability as socket-fallback eligible", () => {
+    expect(isRuntimeSocketFallbackEligible({ code: "ECONNREFUSED" }, "before_peer_auth")).toBe(true);
+    expect(isRuntimeSocketFallbackEligible({ code: "EHOSTUNREACH" }, "before_peer_auth")).toBe(true);
+    expect(isRuntimeSocketFallbackEligible({ code: "ECONNRESET" }, "before_peer_auth")).toBe(true);
+    expect(isRuntimeSocketFallbackEligible({ code: "ECONNREFUSED" }, "connected")).toBe(false);
+    expect(isRuntimeSocketFallbackEligible({ code: "ECONNREFUSED" }, "peer_responded")).toBe(false);
+    expect(isRuntimeSocketFallbackEligible({ code: "EPROTO" }, "before_connect")).toBe(false);
   });
 
   it("normalizes only own data properties within JSON structural bounds", () => {
@@ -123,7 +133,24 @@ describe("RuntimeBridgeClient", () => {
     await client.close(); await bridge.close();
   });
 
-  it("falls back only before publication and never replays a published request", async () => {
+  it.each([
+    ["invalid", { invalidResponseHmac: true }],
+    ["missing", { missingResponseHmac: true }],
+  ] as const)("rejects a %s v2 response HMAC without retrying", async (_name, fault) => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2, ...fault });
+    const client = new RuntimeBridgeClient(); await client.connect(await fixtureV2(bridge.port));
+    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).rejects.toThrow(/proof|envelope/i);
+    expect(bridge.requests).toHaveLength(1); await client.close(); await bridge.close();
+  });
+
+  it("settles a duplicated response once and ignores the duplicate response ID", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2, duplicateResponse: true });
+    const client = new RuntimeBridgeClient(); await client.connect(await fixtureV2(bridge.port));
+    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
+    expect(bridge.requests).toHaveLength(1); await client.close(); await bridge.close();
+  });
+
+  it("falls back only for an unavailable loopback endpoint and never replays a published request", async () => {
     const config = await fixture(65534); const bridge = await MockRuntimeBridge.file({ sessionId: SESSION, token: TOKEN, sessionRoot: config.sessionRoot });
     const client = new RuntimeBridgeClient(); expect(await client.connect(config)).toBe("file");
     await expect(client.request(SESSION, "runtime.get_node", {}, 1000)).resolves.toEqual({ ok: true });
@@ -164,45 +191,82 @@ describe("RuntimeBridgeClient", () => {
     const client = new RuntimeBridgeClient(); const [a, b] = await Promise.all([client.connect(config), client.connect(config)]);
     expect([a, b]).toEqual(["socket", "socket"]); expect(bridge.connections).toBe(1); await client.close(); await bridge.close();
     const forged = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, forgedAck: true }); const bad = new RuntimeBridgeClient();
-    expect(await bad.connect(await fixture(forged.port))).toBe("file"); await bad.close(); await forged.close();
+    await expect(bad.connect(await fixture(forged.port))).rejects.toThrow(/proof|handshake|auth/i); await bad.close(); await forged.close();
   });
 
-  it("keeps file fallback usable when the server proof arrives after the shared deadline", async () => {
+  it("does not fall back after a connected peer misses the handshake deadline", async () => {
     const provisional = await fixture(1);
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, ackDelayMs: 400 });
     const config = { ...provisional, args: ["--script", "x", "--", "--mcp-runtime-config", provisional.configPath] } as const;
     const stored = JSON.parse(await (await import("node:fs/promises")).readFile(config.args[4], "utf8")); stored.preferredPort = bridge.port; await writeFile(config.args[4], JSON.stringify(stored));
-    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(config)).toBe("file");
-    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
-    expect(bridge.confirmations).toBe(0); expect(bridge.requests).toHaveLength(1); await client.close(); await bridge.close();
+    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); await expect(client.connect(config)).rejects.toThrow(/deadline|handshake/i);
+    expect(bridge.confirmations).toBe(0); expect(bridge.requests).toHaveLength(0); await client.close(); await bridge.close();
   });
 
-  it("waits for authenticated peer readiness before publishing socket transport", async () => {
+  it("fails instead of falling back when authenticated peer readiness is delayed", async () => {
     const provisional = await fixture(1);
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, readyDelayMs: 400 });
     const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
-    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(provisional)).toBe("file");
-    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
-    expect(bridge.requests).toHaveLength(1); await client.close(); await bridge.close();
+    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); await expect(client.connect(provisional)).rejects.toThrow(/deadline|handshake/i);
+    expect(bridge.requests).toHaveLength(0); await client.close(); await bridge.close();
   });
 
-  it("keeps file fallback immutable when peer readiness is lost", async () => {
+  it("fails instead of falling back when peer readiness is omitted", async () => {
     const provisional = await fixture(1); const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, omitReady: true });
     const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
-    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(provisional)).toBe("file");
-    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true }); expect(bridge.requests).toHaveLength(1);
+    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); await expect(client.connect(provisional)).rejects.toThrow(/deadline|handshake/i);
+    expect(bridge.requests).toHaveLength(0); await client.close(); await bridge.close();
+  });
+
+  it("fails instead of falling back when readiness is lost after publication", async () => {
+    const provisional = await fixture(1); const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, loseReadyAfterSend: true });
+    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
+    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); await expect(client.connect(provisional)).rejects.toThrow(/deadline|handshake/i); expect(bridge.readinessWrites).toBe(1);
+    expect(bridge.requests).toHaveLength(0); await client.close(); await bridge.close();
+  });
+
+  it("labels every runtime request with its operation class", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN });
+    const client = new RuntimeBridgeClient(); await client.connect(await fixture(bridge.port));
+    await client.request(SESSION, "runtime.health", {}, 1000);
+    await client.request(SESSION, "runtime.wait_physics", { frames: 1 }, 1000);
+    await client.request(SESSION, "runtime.input", { kind: "action", action: "jump", mode: "release" }, 1000);
+    expect(bridge.requests.map(request => request.operation)).toEqual(["read", "wait", "mutating"]);
     await client.close(); await bridge.close();
   });
 
-  it("keeps both peers file-eligible when readiness was written but lost before the client observed it", async () => {
-    const provisional = await fixture(1); const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, sessionRoot: provisional.sessionRoot, loseReadyAfterSend: true });
-    const stored = JSON.parse(await (await import("node:fs/promises")).readFile(provisional.configPath, "utf8")); stored.preferredPort = bridge.port; await writeFile(provisional.configPath, JSON.stringify(stored));
-    // The mock deliberately drops hello_ready after the kernel accepts the write.
-    // Allow Windows worker scheduling to reach that synchronized protocol point;
-    // this remains far below the production 3-second handshake deadline.
-    const client = new RuntimeBridgeClient({ handshakeTimeoutMs: 250 }); expect(await client.connect(provisional)).toBe("file"); expect(bridge.readinessWrites).toBe(1);
-    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true }); expect(bridge.requests).toHaveLength(1);
+  it("cancels a queued wait before dispatch without publishing or replaying it", async () => {
+    const config = await fixture(65534); const bridge = await MockRuntimeBridge.file({ sessionId: SESSION, token: TOKEN, sessionRoot: config.sessionRoot, hold: true });
+    const client = new RuntimeBridgeClient(); await client.connect(config);
+    const first = client.request(SESSION, "runtime.wait_physics", { frames: 1 }, 1000); const controller = new AbortController();
+    const second = client.request(SESSION, "runtime.wait_physics", { frames: 1 }, 1000, { signal: controller.signal });
+    await expect.poll(() => bridge.ids).toEqual([1]); controller.abort(); await expect(second).rejects.toThrow(/cancel/i);
+    expect(bridge.ids).toEqual([1]); await client.close(); await expect(first).rejects.toThrow(/closed/i); await bridge.close();
+  });
+
+  it("expires a queued request before file dispatch and leaves no bridge artifacts", async () => {
+    const config = await fixture(65534); const bridge = await MockRuntimeBridge.file({ sessionId: SESSION, token: TOKEN, sessionRoot: config.sessionRoot, hold: true });
+    const client = new RuntimeBridgeClient(); await client.connect(config);
+    const first = client.request(SESSION, "runtime.wait_physics", { frames: 1 }, 1000); void first.catch(() => undefined);
+    const second = client.request(SESSION, "runtime.scene_tree", {}, 20); const secondFailure = expect(second).rejects.toThrow(/deadline/i); await expect.poll(() => bridge.ids).toEqual([1]);
+    await secondFailure; expect(bridge.ids).toEqual([1]);
+    await client.close(); await expect(first).rejects.toThrow(/closed/i); await bridge.close();
+    expect((await readdir(config.sessionRoot)).filter(name => /^(?:req|resp)-|^\.(?:req|resp)-/.test(name))).toEqual([]);
+  });
+
+  it("handles delayed and interrupted file publication without leaking request or response files", async () => {
+    const config = await fixture(65534); const bridge = await MockRuntimeBridge.file({ sessionId: SESSION, token: TOKEN, sessionRoot: config.sessionRoot, responseDelayMs: 20, interruptFilePublicationMs: 20 });
+    const client = new RuntimeBridgeClient(); await client.connect(config);
+    await expect(client.request(SESSION, "runtime.scene_tree", {}, 1000)).resolves.toEqual({ ok: true });
+    expect((await readdir(config.sessionRoot)).filter(name => /^(?:req|resp)-|^\.(?:req|resp)-/.test(name))).toEqual([]);
     await client.close(); await bridge.close();
+  });
+
+  it("does not replay a mutating request after the selected socket is lost", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, loseSocketAfterRequest: true });
+    const client = new RuntimeBridgeClient(); await client.connect(await fixture(bridge.port));
+    await expect(client.request(SESSION, "runtime.input", { kind: "action", action: "jump", mode: "press" }, 1000)).rejects.toThrow(/closed|publication/i);
+    expect(bridge.requests).toHaveLength(1); expect(bridge.requests[0]?.operation).toBe("mutating"); await client.close(); await bridge.close();
   });
 
   it("normalizes complete request params without invoking getters or toJSON before publication", async () => {

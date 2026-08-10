@@ -15,8 +15,14 @@ interface Options {
   readyDelayMs?: number;
   omitReady?: boolean;
   loseReadyAfterSend?: boolean;
+  loseSocketAfterRequest?: boolean;
   health?: Record<string, any>;
   healthDelayMs?: number;
+  responseDelayMs?: number;
+  invalidResponseHmac?: boolean;
+  missingResponseHmac?: boolean;
+  duplicateResponse?: boolean;
+  interruptFilePublicationMs?: number;
 }
 
 export class MockRuntimeBridge {
@@ -74,7 +80,13 @@ export class MockRuntimeBridge {
             } else socket.destroy();
             continue;
           }
-          if (authenticated) { this.socketLocked = true; void this.respond(v, x => socket.write(encodeFrame(x))); }
+          if (authenticated) {
+            this.socketLocked = true;
+            void this.respond(v, x => {
+              if (this.options.loseSocketAfterRequest) { socket.destroy(); return; }
+              socket.write(encodeFrame(x));
+            });
+          }
         }
       });
     });
@@ -91,7 +103,16 @@ export class MockRuntimeBridge {
           const path = `${this.options.sessionRoot}/${name}`;
           const v = JSON.parse(await readFile(path, "utf8"));
           await unlink(path);
-          await this.respond(v, x => writeFile(`${this.options.sessionRoot}/resp-${v.id}.json`, JSON.stringify(x)));
+          await this.respond(v, async x => {
+            const path = `${this.options.sessionRoot}/resp-${v.id}.json`;
+            const text = JSON.stringify(x);
+            if (this.options.interruptFilePublicationMs && this.options.interruptFilePublicationMs > 0) {
+              const split = Math.max(1, Math.floor(text.length / 2));
+              await writeFile(path, text.slice(0, split));
+              await new Promise(resolve => setTimeout(resolve, this.options.interruptFilePublicationMs));
+            }
+            await writeFile(path, text);
+          });
         }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       finally { this.polling = false; }
@@ -105,12 +126,17 @@ export class MockRuntimeBridge {
     if (v.token !== undefined || v.sessionId !== this.options.sessionId || v.version !== version || v.requestProof !== expected) return;
     this.requests.push(v); this.ids.push(v.id); if (this.options.hold) return;
     for (const extra of this.beforeResponse?.(v) ?? []) await send(extra);
-    if (this.options.healthDelayMs && v.method === "runtime.health") await new Promise(resolve => setTimeout(resolve, this.options.healthDelayMs));
+    const responseDelay = v.method === "runtime.health" ? this.options.healthDelayMs : this.options.responseDelayMs;
+    if (responseDelay) await new Promise(resolve => setTimeout(resolve, responseDelay));
     const data = v.method === "runtime.health" ? (this.options.health ?? defaultHealth()) : { ok: true };
     if (version === 2) {
       const responseNonce = randomBytes(32).toString("hex");
       const result = { status: "ok", data };
-      await send({ type: "response", version, sessionId: this.options.sessionId, id: v.id, responseNonce, responseProof: computeResponseProof(this.options.token, this.options.sessionId, v.id, responseNonce, JSON.stringify(result)), result });
+      const response: Record<string, any> = { type: "response", version, sessionId: this.options.sessionId, id: v.id, responseNonce, responseProof: computeResponseProof(this.options.token, this.options.sessionId, v.id, responseNonce, JSON.stringify(result)), result };
+      if (this.options.missingResponseHmac) delete response.responseProof;
+      else if (this.options.invalidResponseHmac) response.responseProof = "0".repeat(64);
+      await send(response);
+      if (this.options.duplicateResponse) await send(response);
     } else await send({ type: "response", version, sessionId: this.options.sessionId, id: v.id, result: data });
   }
 }
