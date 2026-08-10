@@ -4,6 +4,7 @@ import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { GodotMcpError, redactRuntimeError } from "../errors.js";
 import type { ManagedProcess, ProcessStartOptions, ProcessRunner, StopResult } from "./process.js";
 import type { OutputPage } from "./output-ring.js";
+import { DiagnosticRing, classifyBridgeError, type DiagnosticPage } from "./diagnostics.js";
 import { DapClient, type DapAttachOptions, type DapBreakpointGroup, type DapClientStatus, type DapReference } from "./dap-client.js";
 import { validateHealthResponse, type RuntimeHealthResponse } from "./contract.js";
 
@@ -22,7 +23,7 @@ export interface RuntimePreparedLaunch extends RuntimeLifecycle { process: Proce
 type RuntimePrepareCallback = (sessionId: string, token: string, registerCleanup: (owner: RuntimeLifecycle) => void) => Promise<RuntimePreparedLaunch>;
 
 interface OwnedSession {
-  id: string; secret: string; mode: RuntimeMode; integrated: boolean; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; processChildId: string | undefined; processAttempted: boolean; processStopConfirmed: boolean; processStopResult: StopResult | undefined; bridge: OwnedCleanup<RuntimeBridgeAttachment> | undefined; prepared: OwnedCleanup[]; closedPrepared: WeakSet<RuntimeLifecycle>; lateCleanupPending: boolean; lateCleanupPhase: "prepare" | "start" | "connect" | undefined; lateCleanupPromise: Promise<void> | undefined; lateCleanupError: unknown; operationPending: boolean; operationSettled: Promise<void>; resolveOperation: () => void; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined
+  id: string; secret: string; mode: RuntimeMode; integrated: boolean; state: Exclude<RuntimeSessionState, "idle">; process: ManagedProcess | undefined; processChildId: string | undefined; processAttempted: boolean; processStopConfirmed: boolean; processStopResult: StopResult | undefined; bridge: OwnedCleanup<RuntimeBridgeAttachment> | undefined; prepared: OwnedCleanup[]; closedPrepared: WeakSet<RuntimeLifecycle>; lateCleanupPending: boolean; lateCleanupPhase: "prepare" | "start" | "connect" | undefined; lateCleanupPromise: Promise<void> | undefined; lateCleanupError: unknown; operationPending: boolean; operationSettled: Promise<void>; resolveOperation: () => void; bridgeRoot: string | undefined; bridgeTransport: "socket" | "file" | undefined; dap: DapAttachment | undefined; diagnostics: DiagnosticRing
 }
 
 interface OwnedCleanup<T extends RuntimeLifecycle = RuntimeLifecycle> {
@@ -138,6 +139,12 @@ export class RuntimeSessionCoordinator {
       return { sessionId, running: owned.process.running, ...(exit ? { exit } : {}), ...page, records: page.records.map(record => ({ ...record, text: redactRuntimeSecret(record.text, owned.secret) })) };
     }
     catch (error) { throw new GodotMcpError("invalid_args", error instanceof Error ? error.message : "Invalid output page.", "Use a non-negative safe cursor and a page limit from 1 to 500."); }
+  }
+
+  diagnostics(sessionId: string, since: number, limit: number): DiagnosticPage {
+    const owned = this.owned;
+    if (!owned || owned.id !== sessionId || !["starting", "running", "debug_ready", "failed"].includes(owned.state)) throw invalidSession();
+    return owned.diagnostics.read(since, limit);
   }
 
   attachBridge(sessionId: string, bridge: RuntimeBridgeAttachment, sessionRoot?: string): RuntimeSessionSnapshot {
@@ -577,7 +584,7 @@ export class RuntimeSessionCoordinator {
   private createOwned(mode: RuntimeMode, integrated: boolean): OwnedSession {
     let resolveOperation!: () => void;
     const operationSettled = new Promise<void>(resolve => { resolveOperation = resolve; });
-    return { id: this.sessionId(), secret: this.secret(), mode, integrated, state: "starting", process: undefined, processChildId: undefined, processAttempted: false, processStopConfirmed: false, processStopResult: undefined, bridge: undefined, prepared: [], closedPrepared: new WeakSet(), lateCleanupPending: false, lateCleanupPhase: undefined, lateCleanupPromise: undefined, lateCleanupError: undefined, operationPending: true, operationSettled, resolveOperation, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined };
+    return { id: this.sessionId(), secret: this.secret(), mode, integrated, state: "starting", process: undefined, processChildId: undefined, processAttempted: false, processStopConfirmed: false, processStopResult: undefined, bridge: undefined, prepared: [], closedPrepared: new WeakSet(), lateCleanupPending: false, lateCleanupPhase: undefined, lateCleanupPromise: undefined, lateCleanupError: undefined, operationPending: true, operationSettled, resolveOperation, bridgeRoot: undefined, bridgeTransport: undefined, dap: undefined, diagnostics: new DiagnosticRing() };
   }
 
   private settleOperation(owned: OwnedSession): void {
@@ -594,7 +601,35 @@ export class RuntimeSessionCoordinator {
   }
 
   private getBridge(id: string): OwnedSession { const owned = this.getOwned(id, ["running", "debug_ready"]); if (!owned.process?.running) throw invalidSession(); if (!owned.bridge) throw new GodotMcpError("not_connected", "The runtime bridge is unavailable.", "Launch a new runtime session and wait for bridge attachment."); return owned; }
-  private async bridgeRequest(id: string, method: string, params: unknown): Promise<unknown> { const owned = this.getBridge(id); try { const result = await owned.bridge!.resource.request<unknown>(id, method, params, 5000); const error = optionalOwn(result, "error"); if (typeof error === "string") throw new GodotMcpError("godot_error", "The runtime bridge operation failed.", "Check the running scene and retry with valid runtime values."); return result; } catch (error) { if (error instanceof GodotMcpError) throw error; const message = error instanceof Error ? error.message : ""; if (/deadline|timeout/i.test(message)) throw new GodotMcpError("timeout", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); if (/closed|not connected|socket|transport|publication failed/i.test(message)) throw new GodotMcpError("not_connected", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected."); throw invalidBridge(); } }
+  private async bridgeRequest(id: string, method: string, params: unknown): Promise<unknown> {
+    const owned = this.getBridge(id);
+    try {
+      const result = await owned.bridge!.resource.request<unknown>(id, method, params, 5000);
+      const error = optionalOwn(result, "error");
+      if (typeof error === "string") throw remoteBridgeError();
+      return result;
+    } catch (error) {
+      return this.failBridge(owned, method, error);
+    }
+  }
+
+  private failBridge(owned: OwnedSession, operation: string, error: unknown): never {
+    const classified = classifyBridgeError(error, owned.bridgeTransport);
+    owned.diagnostics.push({
+      severity: "error",
+      component: "bridge",
+      operation,
+      code: classified.code,
+      ...(owned.bridgeTransport ? { transport: owned.bridgeTransport } : {}),
+      retryable: classified.retryable,
+    });
+    const data = Object.freeze({ bridgeCode: classified.code });
+    if (classified.code === "deadline_exceeded") throw new GodotMcpError("timeout", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected.", data);
+    if (classified.code === "transport_closed") throw new GodotMcpError("not_connected", "The runtime bridge request failed.", "Launch a new runtime session if the bridge is no longer connected.", data);
+    if (classified.code === "remote_rejected") throw new GodotMcpError("godot_error", "The runtime bridge operation failed.", "Check the running scene and retry with valid runtime values.", data);
+    if (classified.code === "response_schema_invalid") throw new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources.", data);
+    throw new GodotMcpError("godot_error", "The runtime bridge request failed.", "Launch a new runtime session with compatible bridge resources.", data);
+  }
 }
 
 function snapshot(owned: OwnedSession): RuntimeSessionSnapshot {
@@ -623,7 +658,8 @@ function ownInteger(value: unknown, key: string, minimum: number, maximum: numbe
 function ownArray(value: unknown, key: string): unknown[] { const result = ownValue(value, key); let descriptors: Record<string, PropertyDescriptor>; try { if (!Array.isArray(result)) throw invalidBridge(); descriptors = Object.getOwnPropertyDescriptors(result) as Record<string, PropertyDescriptor>; } catch { throw invalidBridge(); } const length = descriptors.length; if (!length || !("value" in length) || !Number.isInteger(length.value) || length.value < 0 || length.value > 1000) throw invalidBridge(); const output: unknown[] = []; for (let index = 0; index < length.value; index++) { const descriptor = descriptors[String(index)]; if (!descriptor || !("value" in descriptor)) throw invalidBridge(); output.push(descriptor.value); } return output; }
 function ownRecord(value: unknown, key: string): object { const result = ownValue(value, key); if (!result || typeof result !== "object" || Array.isArray(result)) throw invalidBridge(); return result; }
 function cloneJson(value: unknown, seen = new Set<object>(), depth = 0): unknown { if (depth > 16) throw invalidBridge(); if (value === null || typeof value === "boolean" || typeof value === "string") return value; if (typeof value === "number" && Number.isFinite(value)) return value; if (!value || typeof value !== "object" || seen.has(value)) throw invalidBridge(); seen.add(value); try { let array: boolean; try { array = Array.isArray(value); } catch { throw invalidBridge(); } if (array) return Object.freeze(ownArray({ value }, "value").map(item => cloneJson(item, seen, depth + 1))); let descriptors: PropertyDescriptorMap; try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { throw invalidBridge(); } const output: Record<string, unknown> = Object.create(null); for (const [key, descriptor] of Object.entries(descriptors)) if (descriptor.enumerable) { if (!("value" in descriptor)) throw invalidBridge(); output[key] = cloneJson(descriptor.value, seen, depth + 1); } return Object.freeze(output); } finally { seen.delete(value); } }
-function invalidBridge() { return new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources."); }
+function invalidBridge(code: "response_schema_invalid" | "artifact_integrity_failed" = "response_schema_invalid") { return new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources.", Object.freeze({ bridgeCode: code })); }
+function remoteBridgeError() { return Object.assign(new Error("Runtime bridge remote rejection."), { bridgeCode: "remote_rejection", retryable: false }); }
 function screenshotError() { return new GodotMcpError("godot_error", "Runtime screenshot verification failed.", "Capture again in a healthy session and ensure the session artifact directory is unchanged."); }
 function deadlineError() { return new GodotMcpError("timeout", "Debug launch deadline expired before launch completed.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup."); }
 function boundedTimeout(value: number | undefined, fallback: number): number { if (value === undefined || Number.isNaN(value)) return fallback; return Math.max(1, Math.min(60_000, value)); }

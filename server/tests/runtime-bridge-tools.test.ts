@@ -27,16 +27,17 @@ async function coordinatorHarness(root: string, request: (session: string, metho
 function errorPayload(result: any) { expect(result.isError).toBe(true); expect(result.structuredContent).toBeUndefined(); return JSON.parse(result.content[0].text); }
 
 describe("public runtime bridge tools", () => {
-  it("registers five reviewed tools after process tools with exact annotations", async () => {
+  it("registers six reviewed tools after process tools with exact annotations", async () => {
     const h = await harness(base()); try {
       const tools = (await h.client.listTools()).tools.filter(t => t.name.startsWith("godot_runtime_"));
-      expect(tools.map(t => t.name)).toEqual(["godot_runtime_status", "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot"]);
+      expect(tools.map(t => t.name)).toEqual(["godot_runtime_status", "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot", "godot_runtime_events"]);
       expect(tools.map(t => t.annotations)).toEqual([
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       ]);
     } finally { await h.close(); }
   });

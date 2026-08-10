@@ -73,7 +73,8 @@ export class OutputRing {
     const bytes = Uint8Array.from(partial.bytes);
     let invalid = false;
     try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { invalid = true; }
-    const text = new TextDecoder("utf-8").decode(bytes);
+    const decoded = new TextDecoder("utf-8").decode(bytes);
+    const text = this.redact(decoded);
     const size = Buffer.byteLength(text);
     this.records.push({ cursor: this.cursor++, stream, at, text, truncated: partial.truncated || invalid, bytes: size });
     this.retainedBytes += size;

@@ -18,6 +18,18 @@ interface SecretConfig {
 }
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
 
+export class RuntimeBridgeRemoteError extends Error {
+  readonly bridgeCode: string;
+  readonly retryable: boolean;
+
+  constructor(code: string, retryable: boolean) {
+    super(`Runtime bridge remote error ${code}.`);
+    this.name = "RuntimeBridgeRemoteError";
+    this.bridgeCode = code;
+    this.retryable = retryable;
+  }
+}
+
 export class RuntimeBridgeClient {
   private transport: Transport | undefined; private socket: Socket | undefined; private secret: SecretConfig | undefined; private config: BridgeLaunchConfig | undefined;
   private nextId = 1; private exhausted = false; private connectPromise: Promise<Transport> | undefined; private published = false; private closed = false; private filePending = 0; private fileQueue: Promise<void> = Promise.resolve(); private readonly pending = new Map<number, Pending>(); private decoder = new FrameDecoder();
@@ -96,7 +108,7 @@ export class RuntimeBridgeClient {
     if (secret.protocolVersion === 2) {
       try {
         const verified = verifyV2ResponseEnvelope(response, { token: secret.token, sessionId: secret.sessionId }, frame.rawText);
-        if (verified.error !== undefined) pending.reject(new Error(`Runtime bridge ${verified.error.code}.`));
+        if (verified.error !== undefined) pending.reject(new RuntimeBridgeRemoteError(verified.error.code, verified.error.retryable));
         else pending.resolve(verified.result);
       } catch (error) { pending.reject(error as Error); }
       return;
@@ -126,7 +138,7 @@ export class RuntimeBridgeClient {
           await unlink(response);
           if (this.secret!.protocolVersion === 2) {
             const verified = verifyV2ResponseEnvelope(stable.parsed, { token: this.secret!.token, sessionId: this.secret!.sessionId }, stable.rawText);
-            if (verified.error !== undefined) throw new Error(`Runtime bridge ${verified.error.code}.`);
+            if (verified.error !== undefined) throw new RuntimeBridgeRemoteError(verified.error.code, verified.error.retryable);
             return plainJson(verified.result) as T;
           }
           if (typeof stable.parsed.error === "string") throw new Error(stable.parsed.error);

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { GodotMcpError } from "../errors.js";
 import { registerTool, type ToolDefinition } from "../registry.js";
 import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeStopResult } from "../runtime/session.js";
+import type { DiagnosticPage } from "../runtime/diagnostics.js";
 import { validateHealthResponse, type RuntimeHealthResponse } from "../runtime/contract.js";
 
 export interface RuntimeLaunchOptions { scene?: string; args?: string[] }
@@ -11,6 +12,7 @@ export interface RuntimeToolService {
   launch(mode: RuntimeMode, options: RuntimeLaunchOptions): Promise<RuntimeSessionSnapshot>;
   stop(sessionId: string): Promise<RuntimeStopResult>;
   output(sessionId: string, since: number, limit: number): Promise<RuntimeOutput>;
+  diagnostics(sessionId: string, since: number, limit: number): Promise<DiagnosticPage> | DiagnosticPage;
   healthCheck(sessionId: string): Promise<RuntimeHealthResponse>;
   sceneTree?(sessionId: string, maxDepth: number): Promise<unknown>;
   getNode?(sessionId: string, path: string, properties: string[]): Promise<unknown>;
@@ -33,10 +35,13 @@ const stopOutput = z.object({ sessionId, alreadyStopped: z.boolean(), graceful: 
 const recordSchema = z.object({ cursor: z.number().int().safe().min(0), stream: z.enum(["stdout", "stderr"]), at: z.number(), text: z.string(), truncated: z.boolean() }).strict();
 const pageOutput = z.object({ sessionId, running: z.boolean(), exit: exitSchema.optional(), records: z.array(recordSchema), next: z.number().int().safe().min(0), lost: z.number().int().safe().min(0), truncated: z.boolean() }).strict();
 const bridgeSessionId = utf8(128).min(1);
+const diagnosticEventSchema = z.object({ cursor: z.number().int().safe().min(0), at: z.number(), severity: z.enum(["error", "warning", "info"]), component: z.enum(["bridge", "session", "transport", "process"]), operation: utf8(128).min(1), code: utf8(128).min(1), transport: z.enum(["socket", "file"]).optional(), requestId: z.number().int().safe().min(0).optional(), retryable: z.boolean().optional() }).strict();
+const diagnosticsOutput = z.object({ events: z.array(diagnosticEventSchema).max(500), next: z.number().int().safe().min(0), lost: z.number().int().safe().min(0), truncated: z.boolean() }).strict();
 const nodePath = utf8(1024).min(1);
 const propertyName = utf8(256).min(1);
 const actionName = utf8(256).min(1);
 const bridgeBase = { sessionId: bridgeSessionId };
+const diagnosticsInput = z.object({ sessionId: bridgeSessionId, since: z.number().int().safe().min(0).default(0), limit: z.number().int().min(1).max(500).default(100) }).strict();
 const sceneTreeInput = z.object({ ...bridgeBase, maxDepth: z.number().int().min(1).max(32).default(8) }).strict();
 const nodeInput = z.object({ ...bridgeBase, path: nodePath, properties: z.array(propertyName).max(64).default([]) }).strict();
 const inputSchema = z.object({ ...bridgeBase, kind: z.enum(["action", "key", "mouse_button"]), action: actionName.optional(), mode: z.enum(["press", "release", "press_release"]).optional(), keycode: z.number().int().min(0).max(0x7fffffff).optional(), button: z.number().int().min(1).max(5).optional(), pressed: z.boolean().optional(), holdMs: z.number().int().min(0).max(2000).default(0) }).strict().superRefine((value, context) => {
@@ -54,7 +59,7 @@ const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.l
 const healthOutput = z.object({ sessionId: bridgeSessionId, ready: z.literal(true), manifestVersion: z.literal(2), protocolVersion: z.literal(2), addonFingerprint: z.string().regex(/^[a-f0-9]{64}$/), engine: z.object({ major: z.number().int().nonnegative(), minor: z.number().int().nonnegative(), patch: z.number().int().nonnegative(), status: utf8(128).min(1) }).strict(), capabilities: healthCapabilities, physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 
 const unavailable = (): never => { throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Configure Godot and the runtime session coordinator before using process tools."); };
-export const disconnectedRuntime: RuntimeToolService = { launch: async () => unavailable(), stop: async () => unavailable(), output: async () => unavailable(), healthCheck: async () => unavailable() };
+export const disconnectedRuntime: RuntimeToolService = { launch: async () => unavailable(), stop: async () => unavailable(), output: async () => unavailable(), diagnostics: async () => unavailable(), healthCheck: async () => unavailable() };
 
 export function registerRuntimeTools(server: McpServer, service: RuntimeToolService): void {
   const registerRuntimeTool = <Input extends Record<string, unknown>, Output extends Record<string, unknown>>(definition: ToolDefinition<Input, Output>) => registerTool(server, definition, service.redactError?.bind(service));
@@ -79,6 +84,8 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (value: any) => { const input = value.kind === "action" ? { kind: value.kind, action: value.action, mode: value.mode, holdMs: value.holdMs } : value.kind === "key" ? { kind: value.kind, keycode: value.keycode, pressed: value.pressed, holdMs: value.holdMs } : { kind: value.kind, button: value.button, pressed: value.pressed, holdMs: value.holdMs }; return normalizeInput(await bridgeOperation(service, service.input)(value.sessionId, input)); } });
   registerRuntimeTool({ name: "godot_runtime_screenshot", description: "Capture and verify one contained runtime viewport PNG.", inputSchema: screenshotInput, outputSchema: screenshotOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; name?: string }) => normalizeScreenshot(await bridgeOperation(service, service.screenshot)(input.sessionId, input.name)) });
+  registerRuntimeTool({ name: "godot_runtime_events", description: "Read a bounded cursor page of safe runtime diagnostic events.", inputSchema: diagnosticsInput, outputSchema: diagnosticsOutput,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; since: number; limit: number }) => normalizeDiagnostics(await service.diagnostics(input.sessionId, input.since, input.limit)) });
 }
 
 function own(value: unknown, key: string): unknown {
@@ -92,6 +99,25 @@ function normalizeExit(value: unknown) { return parsed(exitSchema, { code: own(v
 function normalizeLaunch(value: unknown) { const bridgeTransport = optionalOwn(value, "bridgeTransport"); return parsed(runOutput, { sessionId: own(value, "id"), mode: own(value, "mode"), pid: own(value, "pid"), ...(bridgeTransport === undefined ? {} : { bridgeTransport }), startedAt: own(value, "startedAt") }); }
 function normalizeStop(value: unknown) { const exit = optionalOwn(value, "exit"); return parsed(stopOutput, { sessionId: own(value, "sessionId"), alreadyStopped: own(value, "alreadyStopped"), graceful: own(value, "graceful"), forced: own(value, "forced"), ...(exit === undefined ? {} : { exit: normalizeExit(exit) }) }); }
 function normalizePage(value: unknown) { const records = own(value, "records"); if (!Array.isArray(records)) throw malformed(); const exit = optionalOwn(value, "exit"); return parsed(pageOutput, { sessionId: own(value, "sessionId"), running: own(value, "running"), ...(exit === undefined ? {} : { exit: normalizeExit(exit) }), records: records.map(item => parsed(recordSchema, { cursor: own(item, "cursor"), stream: own(item, "stream"), at: own(item, "at"), text: own(item, "text"), truncated: own(item, "truncated") })), next: own(value, "next"), lost: own(value, "lost"), truncated: own(value, "truncated") }); }
+function normalizeDiagnostics(value: unknown) {
+  const events = dataArray(own(value, "events"), 500).map(item => {
+    const transport = optionalOwn(item, "transport");
+    const requestId = optionalOwn(item, "requestId");
+    const retryable = optionalOwn(item, "retryable");
+    return parsed(diagnosticEventSchema, {
+      cursor: own(item, "cursor"),
+      at: own(item, "at"),
+      severity: own(item, "severity"),
+      component: own(item, "component"),
+      operation: own(item, "operation"),
+      code: own(item, "code"),
+      ...(transport === undefined ? {} : { transport }),
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(retryable === undefined ? {} : { retryable }),
+    });
+  });
+  return parsed(diagnosticsOutput, { events, next: own(value, "next"), lost: own(value, "lost"), truncated: own(value, "truncated") });
+}
 function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth") } }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
 function normalizeInput(value: unknown) { return parsed(inputOutput, { sessionId: own(value, "sessionId"), accepted: own(value, "accepted") }); }
