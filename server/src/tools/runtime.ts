@@ -51,7 +51,8 @@ const inputSchema = z.object({ ...bridgeBase, kind: z.enum(["action", "key", "mo
 });
 const screenshotInput = z.object({ ...bridgeBase, name: utf8(256).regex(/^(?!.*\.\.)(?!.*[\\/])[^\\/]+\.png$/).optional() }).strict();
 const nodeRecord = z.object({ path: nodePath, name: utf8(256), type: utf8(256), depth: z.number().int().min(0).max(32) }).strict();
-const treeOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(nodeRecord).max(1000), truncated: z.object({ nodes: z.boolean(), depth: z.boolean() }).strict() }).strict();
+const truncationSchema = z.object({ nodes: z.boolean(), depth: z.boolean(), bytes: z.boolean(), children: z.boolean() }).strict();
+const treeOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(nodeRecord).max(1000), truncated: truncationSchema }).strict();
 const nodeOutput = z.object({ sessionId: bridgeSessionId, path: nodePath, type: utf8(256), properties: z.record(z.string(), z.json()), omittedProperties: z.array(propertyName).max(64) }).strict();
 const inputOutput = z.object({ sessionId: bridgeSessionId, accepted: z.literal(true) }).strict();
 const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png") }).strict();
@@ -118,7 +119,7 @@ function normalizeDiagnostics(value: unknown) {
   });
   return parsed(diagnosticsOutput, { events, next: own(value, "next"), lost: own(value, "lost"), truncated: own(value, "truncated") });
 }
-function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth") } }); }
+function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth"), bytes: own(truncation, "bytes"), children: own(truncation, "children") } }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
 function normalizeInput(value: unknown) { return parsed(inputOutput, { sessionId: own(value, "sessionId"), accepted: own(value, "accepted") }); }
 function normalizeHealth(sessionId: string, value: unknown) {

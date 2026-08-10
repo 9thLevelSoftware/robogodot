@@ -54,7 +54,7 @@ describe("public runtime bridge tools", () => {
     } finally { await h.close(); }
   });
   it("dispatches bounded inputs and publishes exact normalized own-data outputs", async () => {
-    const inherited = Object.create({ token: "leak" }); Object.assign(inherited, { sessionId: SESSION, nodes: [{ path: ".", name: "Root", type: "Node", depth: 0, extra: true }], truncated: { nodes: false, depth: true }, extra: true });
+    const inherited = Object.create({ token: "leak" }); Object.assign(inherited, { sessionId: SESSION, nodes: [{ path: ".", name: "Root", type: "Node", depth: 0, extra: true }], truncated: { nodes: false, depth: true, bytes: false, children: false }, extra: true });
     const runtime = { ...base(), sceneTree: vi.fn().mockResolvedValue(inherited), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: { name: "Root" }, omittedProperties: ["script"], secret: "leak" }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 8, height: 6, bytes: 80, sha256: "b".repeat(64), format: "png" }) };
     const h = await harness(runtime); try {
       for (const [name, arguments_] of [
@@ -107,7 +107,7 @@ describe("public runtime bridge tools", () => {
   it("binds bridge operations to the active session and verifies a contained PNG", async () => {
     const root = await tempRoot("robogodot-shot-"); const shots = join(root, "shots"); await mkdir(shots);
     const png = makePng(); const shot = join(shots, "a.png"); await writeFile(shot, png);
-    const h = await coordinatorHarness(root, async (_session, method) => method === "runtime.scene_tree" ? { nodes: [{ path: ".", name: "Root", type: "Node", depth: 0 }], truncated: false } : method === "runtime.get_node" ? { path: ".", type: "Node", properties: { name: "Root" } } : method === "runtime.input" ? { ok: true } : { path: shot, format: "png", width: 8, height: 6, bytes: png.length });
+    const h = await coordinatorHarness(root, async (_session, method) => method === "runtime.scene_tree" ? { nodes: [{ path: ".", name: "Root", type: "Node", depth: 0 }], truncated: { nodes: false, depth: false, bytes: false, children: false } } : method === "runtime.get_node" ? { path: ".", type: "Node", properties: { name: "Root" } } : method === "runtime.input" ? { ok: true } : { path: shot, format: "png", width: 8, height: 6, bytes: png.length });
     try {
       const result = await h.client.callTool({ name: "godot_runtime_screenshot", arguments: { sessionId: SESSION, name: "a.png" } });
       expect(result).toMatchObject({ structuredContent: { sessionId: SESSION, path: "shots/a.png", absolutePath: shot, width: 8, height: 6, bytes: 24, format: "png" } });
@@ -117,10 +117,10 @@ describe("public runtime bridge tools", () => {
     expect(h.runner.stop.mock.invocationCallOrder[0]).toBeLessThan(h.bridge.close.mock.invocationCallOrder[0]!);
   });
 
-  it("declares coordinator-backed node/depth truncation and every property omission", async () => {
-    const root = await tempRoot("robogodot-data-"); const h = await coordinatorHarness(root, async (_session, method) => method === "runtime.scene_tree" ? { nodes: [{ path: ".", name: "Root", type: "Node", depth: 0 }, { path: "Child", name: "Child", type: "Node", depth: 2 }], truncated: true } : { path: ".", type: "Node", properties: { name: "Root", invalid: Number.NaN } });
+  it("declares coordinator-backed truncation causes and every property omission", async () => {
+    const root = await tempRoot("robogodot-data-"); const h = await coordinatorHarness(root, async (_session, method) => method === "runtime.scene_tree" ? { nodes: [{ path: ".", name: "Root", type: "Node", depth: 0 }, { path: "Child", name: "Child", type: "Node", depth: 2 }], truncated: { nodes: true, depth: true, bytes: true, children: false } } : { path: ".", type: "Node", properties: { name: "Root", invalid: Number.NaN } });
     try {
-      const tree = await h.client.callTool({ name: "godot_runtime_scene_tree", arguments: { sessionId: SESSION, maxDepth: 2 } }); expect(tree.structuredContent).toMatchObject({ truncated: { nodes: true, depth: true } });
+      const tree = await h.client.callTool({ name: "godot_runtime_scene_tree", arguments: { sessionId: SESSION, maxDepth: 2 } }); expect(tree.structuredContent).toMatchObject({ truncated: { nodes: true, depth: true, bytes: true, children: false } });
       const node = await h.client.callTool({ name: "godot_runtime_get_node", arguments: { sessionId: SESSION, path: ".", properties: ["name", "missing", "invalid"] } }); expect(node.structuredContent).toEqual({ sessionId: SESSION, path: ".", type: "Node", properties: { name: "Root" }, omittedProperties: ["missing", "invalid"] });
     } finally { await h.dispose(); await rm(root, { recursive: true, force: true }); }
   });

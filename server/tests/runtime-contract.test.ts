@@ -69,7 +69,7 @@ describe("runtime v2 contract", () => {
   it("computes the deterministic addon fingerprint", async () => {
     const fingerprint = await computeAddonFingerprint(ADDON_DIR);
     expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(fingerprint).toBe("0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57");
+    expect(fingerprint).toBe("e8efd1971631b863d59bc90100fd0158016c56773be55efc9f8314f6198f2fe1");
   });
 
   it("rejects v1 when validating the v2 protocol contract", () => {
@@ -81,7 +81,7 @@ describe("runtime v2 contract", () => {
     const health = {
       manifestVersion: 2,
       protocolVersion: 2,
-      addonFingerprint: "0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57",
+      addonFingerprint: "e8efd1971631b863d59bc90100fd0158016c56773be55efc9f8314f6198f2fe1",
       engine: { major: 4, minor: 5, patch: 0, status: "stable" },
       capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true },
       physicsFrame: 11,

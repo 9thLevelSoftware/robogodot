@@ -86,10 +86,17 @@ export class FrameDecoder {
   }
 }
 
-export function plainJson(value: unknown): unknown {
+export interface PlainJsonOptions {
+  readonly maxNodes?: number;
+  readonly maxArrayLength?: number;
+}
+
+export function plainJson(value: unknown, options: PlainJsonOptions = {}): unknown {
+  const maxNodes = options.maxNodes ?? 1000;
+  const maxArrayLength = options.maxArrayLength ?? 500;
   const seen = new Set<object>(); let nodes = 0;
   const visit = (input: unknown, depth: number): unknown => {
-    if (++nodes > 1000) throw new Error("Runtime bridge result exceeds node bound.");
+    if (++nodes > maxNodes) throw new Error("Runtime bridge result exceeds node bound.");
     if (depth > 32) throw new Error("Runtime bridge result exceeds depth bound.");
     if (input === null || typeof input === "boolean") return input;
     if (typeof input === "string") { if (Buffer.byteLength(input, "utf8") > 8192) throw new Error("Runtime bridge string exceeds bound."); return input; }
@@ -100,7 +107,7 @@ export function plainJson(value: unknown): unknown {
       let descriptors: PropertyDescriptorMap;
       try { descriptors = Object.getOwnPropertyDescriptors(input); } catch { throw new Error("Invalid bridge result object."); }
       if (Array.isArray(input)) {
-        const lengthDescriptor = descriptors.length; if (!lengthDescriptor || !("value" in lengthDescriptor) || !Number.isInteger(lengthDescriptor.value) || lengthDescriptor.value < 0 || lengthDescriptor.value > 500) throw new Error("Runtime bridge array exceeds bound.");
+        const lengthDescriptor = descriptors.length; if (!lengthDescriptor || !("value" in lengthDescriptor) || !Number.isInteger(lengthDescriptor.value) || lengthDescriptor.value < 0 || lengthDescriptor.value > maxArrayLength) throw new Error("Runtime bridge array exceeds bound.");
         const length = lengthDescriptor.value as number; const allowed = new Set(["length", ...Array.from({ length }, (_, index) => String(index))]); if (Object.keys(descriptors).some(key => !allowed.has(key))) throw new Error("Runtime bridge array properties are invalid.");
         const output = new Array<unknown>(length);
         for (let index = 0; index < length; index++) { const descriptor = descriptors[String(index)]; if (!descriptor) { output[index] = null; continue; } if (!("value" in descriptor)) throw new Error("Runtime bridge accepts data property values only."); output[index] = visit(descriptor.value, depth + 1); }

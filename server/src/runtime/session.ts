@@ -167,10 +167,9 @@ export class RuntimeSessionCoordinator {
     const raw = await this.bridgeRequest(sessionId, "runtime.scene_tree", { maxDepth }); const nodes = ownArray(raw, "nodes");
     if (nodes.length > 1000) throw invalidBridge();
     const normalized = nodes.map(item => Object.freeze({ path: ownString(item, "path", 1024), name: ownString(item, "name", 256), type: ownString(item, "type", 256), depth: ownInteger(item, "depth", 0, 32) }));
-    const nodeTruncated = ownBoolean(raw, "truncated");
-    // Task 4 exposes no child-count proof at the cutoff, so reaching maxDepth is
-    // conservatively declared as depth truncation rather than claiming completeness.
-    return Object.freeze({ sessionId, nodes: Object.freeze(normalized), truncated: Object.freeze({ nodes: nodeTruncated, depth: normalized.some(node => node.depth >= maxDepth) }) });
+    const truncation = ownRecord(raw, "truncated");
+    const truncated = Object.freeze({ nodes: ownBoolean(truncation, "nodes"), depth: ownBoolean(truncation, "depth"), bytes: ownBoolean(truncation, "bytes"), children: ownBoolean(truncation, "children") });
+    return Object.freeze({ sessionId, nodes: Object.freeze(normalized), truncated });
   }
 
   async getNode(sessionId: string, path: string, properties: string[]): Promise<unknown> {

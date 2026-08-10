@@ -12,7 +12,7 @@ import { terminateWindowsProcessTree } from "../src/lsp/host.js";
 import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, cleanupLiveProject as cleanupIsolatedProject, createIsolatedGodotProject, createMinimalGodotEnvironment, installAddonIntoIsolatedProject, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit, waitForProcessConnection } from "./live-support.js";
 
 interface LaunchResult { sessionId: string; mode: "normal"; pid: number; startedAt: number; bridgeTransport?: "socket" | "file" }
-interface RuntimeSceneTree { sessionId: string; nodes: Array<{ path: string; name: string; type: string; depth: number }>; truncated: { nodes: boolean; depth: boolean } }
+interface RuntimeSceneTree { sessionId: string; nodes: Array<{ path: string; name: string; type: string; depth: number }>; truncated: { nodes: boolean; depth: boolean; bytes: boolean; children: boolean } }
 interface ManagedEditor {
   child: ChildProcess;
   capture: ReturnType<typeof captureBoundedOutput>;
@@ -225,7 +225,7 @@ async function assertCurrentSceneTreeFailure(client: Client, sessionId: string):
 async function assertCurrentSceneTreeSuccess(client: Client, sessionId: string): Promise<void> {
   const tree = await call<RuntimeSceneTree>(client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
   expect(tree.sessionId).toBe(sessionId);
-  expect(tree.truncated).toEqual({ nodes: false, depth: false });
+  expect(tree.truncated).toEqual({ nodes: false, depth: false, bytes: false, children: false });
   expect(tree.nodes).toEqual(expect.arrayContaining([
     { path: ".", name: "RuntimeFixture3D", type: "Node3D", depth: 0 },
     { path: "CharacterBody3D", name: "CharacterBody3D", type: "CharacterBody3D", depth: 1 },

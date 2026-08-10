@@ -14,7 +14,7 @@ const phase5Contracts = [
   ["godot_run_project", "optional `scene`, optional `arguments`", '`{ sessionId, mode: "normal", pid, bridgeTransport?, startedAt }`', [false, false, false, true]],
   ["godot_stop_project", "`sessionId`", "`{ sessionId, alreadyStopped, graceful, forced, exit? }`; `exit` has `code`, `signal`, `at`, optional `error`", [false, true, true, true]],
   ["godot_run_output", "`sessionId`; `since` safe integer ≥0, default 0; `limit` 1–500, default 100", "`{ sessionId, running, exit?, records, next, lost, truncated }`; each record has `cursor`, `stream` (`stdout` or `stderr`), `at`, `text`, `truncated`", [true, false, false, true]],
-  ["godot_runtime_scene_tree", "`sessionId`; `maxDepth` 1–32, default 8", "`{ sessionId, nodes, truncated: { nodes, depth } }`; each node has `path`, `name`, `type`, `depth`", [true, false, true, true]],
+  ["godot_runtime_scene_tree", "`sessionId`; `maxDepth` 1–32, default 8", "`{ sessionId, nodes, truncated: { nodes, depth, bytes, children } }`; each node has `path`, `name`, `type`, `depth`", [true, false, true, true]],
   ["godot_runtime_get_node", "`sessionId`, node `path`, up to 64 allowlisted `properties`", "`{ sessionId, path, type, properties, omittedProperties }`", [true, false, true, true]],
   ["godot_runtime_input", "`sessionId` and exactly one `action`, `key`, or `mouse_button` form; `holdMs` 0–2000", "`{ sessionId, accepted: true }`", [false, false, false, true]],
   ["godot_runtime_screenshot", "`sessionId`; optional contained leaf `.png` name", '`{ sessionId, path, absolutePath, width, height, bytes, sha256, format: "png" }`', [false, false, false, true]],

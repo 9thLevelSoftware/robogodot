@@ -1,6 +1,7 @@
 extends SceneTree
 
 const RuntimeBridge = preload("res://addons/godot_control_mcp/runtime/runtime_bridge.gd")
+const SceneBridge = preload("res://addons/godot_control_mcp/runtime/scene_bridge.gd")
 const ScreenshotBridge = preload("res://addons/godot_control_mcp/runtime/screenshot_bridge.gd")
 const SESSION := "0123456789abcdef0123456789abcdef"
 const TOKEN := "runtime-smoke-token-runtime-smoke-token"
@@ -25,6 +26,27 @@ func _run() -> void:
 	var getter_probe := GetterProbe.new(); getter_probe.name = "GetterProbe"; runtime_root.add_child(getter_probe)
 	var cursor := runtime_root
 	for i in range(40): var child := Node.new(); child.name = "N%d" % i; cursor.add_child(child); cursor = child
+	var scene_bridge := SceneBridge.new()
+	var bounded_tree: Dictionary = scene_bridge.scene_tree(runtime_root, {"maxDepth": 32})
+	var bounded_truncation: Dictionary = bounded_tree.get("truncated", {})
+	_assert(bounded_tree.get("nodes", []).all(func(item): return item.name is String and item.type is String and item.path is String and item.depth is int), "scene tree coerces StringName values")
+	_assert(bounded_truncation.get("depth") == true and bounded_truncation.get("nodes") == false and bounded_truncation.get("bytes") == false and bounded_truncation.get("children") == false, "scene tree reports depth truncation")
+	_assert(JSON.stringify(bounded_tree).to_utf8_buffer().size() <= 120 * 1024, "scene tree stays below byte budget")
+	var wide_root := Node.new(); wide_root.name = "WideRoot"; runtime_root.add_child(wide_root)
+	for i in range(700): var wide_child := Node.new(); wide_child.name = "Wide_%03d_%s" % [i, "é".repeat(120)]; wide_root.add_child(wide_child)
+	var wide_tree: Dictionary = scene_bridge.scene_tree(wide_root, {"maxDepth": 1})
+	_assert(wide_tree.get("truncated", {}).get("bytes") == true and JSON.stringify(wide_tree).to_utf8_buffer().size() <= 120 * 1024, "scene tree reports byte truncation")
+	var child_cap_root := Node.new(); child_cap_root.name = "ChildCapRoot"; runtime_root.add_child(child_cap_root)
+	for i in range(501): var child_cap := Node.new(); child_cap.name = "Child%03d" % i; child_cap_root.add_child(child_cap)
+	var child_cap_tree: Dictionary = scene_bridge.scene_tree(child_cap_root, {"maxDepth": 1})
+	_assert(child_cap_tree.get("truncated", {}).get("children") == true and child_cap_tree.get("nodes", []).size() == 501, "scene tree reports child truncation")
+	var node_cap_root := Node.new(); node_cap_root.name = "NodeCapRoot"; runtime_root.add_child(node_cap_root)
+	for branch_index in range(2):
+		var branch := Node.new(); branch.name = "Branch%02d" % branch_index; node_cap_root.add_child(branch)
+		for child_index in range(500): var node_cap_child := Node.new(); node_cap_child.name = "Node%03d_%03d" % [branch_index, child_index]; branch.add_child(node_cap_child)
+	var node_cap_tree: Dictionary = scene_bridge.scene_tree(node_cap_root, {"maxDepth": 2})
+	_assert(node_cap_tree.get("truncated", {}).get("nodes") == true and node_cap_tree.get("nodes", []).size() == 1000, "scene tree reports node truncation")
+	wide_root.queue_free(); child_cap_root.queue_free(); node_cap_root.queue_free()
 	InputMap.add_action("runtime_smoke_action")
 	bridge = RuntimeBridge.new(); root.add_child(bridge)
 	# JSON.parse may represent integral protocol numbers as floats; proof bytes must

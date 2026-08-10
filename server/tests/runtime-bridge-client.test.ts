@@ -61,6 +61,7 @@ describe("runtime bridge protocol", () => {
     expect(() => plainJson(Number.NaN)).toThrow(/finite/i);
     expect(() => plainJson("x".repeat(8193))).toThrow(/string/i);
     expect(() => plainJson(Array.from({ length: 501 }))).toThrow(/array/i);
+    expect(plainJson(Array.from({ length: 501 }, () => 0), { maxArrayLength: 1000 })).toHaveLength(501);
     expect(() => plainJson(Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`k${i}`, i])))).toThrow(/keys/i);
     let arrayReads = 0; const accessor = [1]; Object.defineProperty(accessor, "0", { enumerable: true, get() { arrayReads++; return 1; } });
     expect(() => plainJson(accessor)).toThrow(/data property/i); expect(arrayReads).toBe(0);

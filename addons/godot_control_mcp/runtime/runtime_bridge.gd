@@ -80,7 +80,7 @@ func _process_socket_message(parsed: Variant) -> void:
 	var id: int = int(parsed.id)
 	if id <= _last_id: return
 	_last_id = id
-	var response := _response_success(id, _dispatch(parsed.method, validated.params))
+	var response := _response_for_result(id, _dispatch(parsed.method, validated.params))
 	if JSON.stringify(response).to_utf8_buffer().size() > MAX_JSON: response = _response_error(id, "internal_error", false)
 	_send_socket(response)
 
@@ -117,9 +117,11 @@ func _process_file(name: String) -> void:
 	if id <= _last_id: return
 	_last_id = id
 	var result := _dispatch(parsed.method, validated.params)
-	var response := _response_success(id, result)
+	var response := _response_for_result(id, result)
 	var text := JSON.stringify(response)
-	if text.to_utf8_buffer().size() > MAX_JSON: response = _response_error(id, "internal_error", false); text = JSON.stringify(response)
+	if text.to_utf8_buffer().size() > MAX_JSON:
+		response = _response_error(id, "internal_error", false)
+		text = JSON.stringify(response)
 	var temp: String = config.sessionRoot.path_join(".resp-%d-%s.tmp" % [id, Crypto.new().generate_random_bytes(16).hex_encode()]); var final: String = config.sessionRoot.path_join("resp-%d.json" % id)
 	var response_file := FileAccess.open(temp, FileAccess.WRITE)
 	if response_file == null: return
@@ -136,6 +138,18 @@ func _validated_request(request: Dictionary) -> Dictionary:
 	if not _fixed_equal(supplied, expected): return {"ok":false}
 	var params: Variant = JSON.parse_string(params_json)
 	return {"ok":true, "params":params} if params is Dictionary else {"ok":false}
+
+func _response_for_result(id: int, data: Dictionary) -> Dictionary:
+	if int(config.protocolVersion) == Manifest.PROTOCOL_VERSION:
+		var error: Variant = data.get("error")
+		if error is String: return _response_error(id, _error_code(error), false)
+	return _response_success(id, data)
+
+func _error_code(message: String) -> String:
+	if message == "node not found": return "node_not_found"
+	if message in ["screenshot viewport unavailable", "screenshot readback failed"]: return "render_unavailable"
+	if message in ["screenshot write failed", "screenshot publication failed", "screenshot verification failed"]: return "internal_error"
+	return "invalid_params"
 
 func _response_success(id: int, data: Dictionary) -> Dictionary:
 	if int(config.protocolVersion) != Manifest.PROTOCOL_VERSION:

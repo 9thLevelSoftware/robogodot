@@ -36,7 +36,7 @@ export const RUNTIME_FINGERPRINT_FILES = [
 ] as const;
 
 // Updated whenever the canonical runtime addon source changes.
-export const RUNTIME_ADDON_FINGERPRINT = "0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57" as const;
+export const RUNTIME_ADDON_FINGERPRINT = "e8efd1971631b863d59bc90100fd0158016c56773be55efc9f8314f6198f2fe1" as const;
 
 export const RESPONSE_PROOF_LABEL = "robogodot-response-v2" as const;
 export const REQUEST_PROOF_LABEL_V1 = "robogodot-request-v1" as const;

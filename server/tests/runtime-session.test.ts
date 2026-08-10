@@ -23,7 +23,7 @@ const healthResponse = () => ({
   renderFrame: 1,
 });
 const healthyBridge = (health: unknown = healthResponse()) => {
-  const request = vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? health : { nodes: [], truncated: false });
+  const request = vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? health : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } });
   return { request, close: vi.fn().mockResolvedValue(undefined) };
 };
 
@@ -31,7 +31,7 @@ describe("RuntimeSessionCoordinator", () => {
   it("verifies runtime health and a shallow scene-tree probe before DAP attachment", async () => {
     const order: string[] = [];
     const bridge = healthyBridge();
-    bridge.request.mockImplementation(async (_sessionId: string, method: string) => { order.push(method); return method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }; });
+    bridge.request.mockImplementation(async (_sessionId: string, method: string) => { order.push(method); return method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }; });
     const dap = { status: { state: "disconnected" }, attach: vi.fn().mockImplementation(async () => { order.push("dap"); }), setBreakpoints: vi.fn(), continue: vi.fn(), step: vi.fn(), stack: vi.fn(), inspect: vi.fn(), close: vi.fn() };
     const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }) };
     const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: bridge, root: "root", transport: "socket" }), close: vi.fn() };
@@ -155,7 +155,7 @@ describe("RuntimeSessionCoordinator", () => {
     const launch = coordinator.integratedLaunch("normal", async () => prepared);
 
     await vi.waitFor(() => expect(prepared.connect).toHaveBeenCalledOnce());
-    expect(() => coordinator.attachBridge("h".repeat(32), { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: manualClose })).toThrowError(expect.objectContaining({ code: "godot_error" }));
+    expect(() => coordinator.attachBridge("h".repeat(32), { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: manualClose })).toThrowError(expect.objectContaining({ code: "godot_error" }));
     release({ attachment: { request: healthyBridge().request, close: serviceClose }, root: "root", transport: "socket" });
 
     const session = await launch;
@@ -256,7 +256,7 @@ describe("RuntimeSessionCoordinator", () => {
       const managed = processView();
       const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
       const prepared = { process: options, connect: vi.fn().mockReturnValue(connecting), close: vi.fn().mockResolvedValue(undefined) };
-      const bridge = { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: bridgeClose };
+      const bridge = { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: bridgeClose };
       const sessionId = "l".repeat(32);
       const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
       const launch = coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 100 });
@@ -325,7 +325,7 @@ describe("RuntimeSessionCoordinator", () => {
     let status: any = { state: "disconnected", stoppedGeneration: 0 }; const dapClose = vi.fn();
     const dap = { get status() { return status; }, attach: vi.fn().mockImplementation(async () => { status = { state: "degraded", stoppedGeneration: 0, degradation: { mode: "process_plus_bridge", dapAvailable: false, reason: "capability unavailable" } }; throw new Error("capability unavailable"); }), setBreakpoints: vi.fn(), continue: vi.fn(), step: vi.fn(), stack: vi.fn(), inspect: vi.fn(), close: dapClose };
     const managed = processView(); const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
-    const bridge = { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() }; const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: bridge, root: "root", transport: "socket" }), close: vi.fn() };
+    const bridge = { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() }; const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: bridge, root: "root", transport: "socket" }), close: vi.fn() };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, dapFactory: () => dap as any, sessionId: () => "e".repeat(32) });
     const failure = await coordinator.integratedLaunch("debug", async () => prepared, { host: "127.0.0.1", port: 6006, timeoutMs: 1000 }).catch(error => error);
     expect(failure).toMatchObject({ code: "not_connected", data: { sessionId: "e".repeat(32), state: "running", bridgeTransport: "socket", degradation: { mode: "process_plus_bridge", dapAvailable: false } } });
@@ -477,7 +477,7 @@ describe("RuntimeSessionCoordinator", () => {
       const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
       const root = await mkdtemp(join(tmpdir(), "robogodot-runtime-port-")); const sessionRoot = join(root, "a"); const configPath = join(sessionRoot, "bridge-config-v1.json"); await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "a".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
-      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() };
+      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() };
       const service = createRuntimeService(config, {} as any, { environment: { GODOT_RUNTIME_PORT: String(config.runtimePort) }, runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
       const session = await service.launch("normal", {});
       expect(config.runtimePort).toBe(42001);
@@ -499,7 +499,7 @@ describe("RuntimeSessionCoordinator", () => {
       const runner = new ProcessRunner({ spawn: spawn as any, validate: vi.fn().mockResolvedValue(undefined), verifyTree: vi.fn().mockResolvedValue(undefined) });
       const root = await mkdtemp(join(tmpdir(), "robogodot-runtime-spawn-")); const sessionRoot = join(root, "b"); const configPath = join(sessionRoot, "bridge-config-v1.json"); await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "b".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
-      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() };
+      const bridgeClient = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() };
       const service = createRuntimeService(config, {} as any, { runner, bootstrap: bootstrap as any, runtimeClientFactory: () => bridgeClient as any });
       const launching = service.launch("normal", {});
       await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
@@ -523,7 +523,7 @@ describe("RuntimeSessionCoordinator", () => {
       const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }), stopCurrent: vi.fn() };
       const configPath = join(stage, "bridge-config-v1.json"); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "c".repeat(32), userRoot: stage, sessionRoot: stage, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn() };
-      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() };
       const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
       const session = await service.launch("normal", {});
       const launched = runner.start.mock.calls[0]![0] as any;
@@ -613,8 +613,8 @@ describe("RuntimeSessionCoordinator", () => {
   it("locks the first bridge and screenshot containment authority for the active session", async () => {
     const order: string[] = []; const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockImplementation(async () => { order.push("process"); return { childId: "child", alreadyStopped: false, graceful: true, forced: false }; }), stopCurrent: vi.fn() };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any }); const session = await coordinator.launch("normal", options);
-    const original = { request: vi.fn().mockResolvedValue({ nodes: [], truncated: false }), close: vi.fn().mockImplementation(() => { order.push("original"); }) };
-    const replacement = { request: vi.fn().mockResolvedValue({ nodes: [], truncated: false }), close: vi.fn().mockImplementation(() => { order.push("replacement"); }) };
+    const original = { request: vi.fn().mockResolvedValue({ nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn().mockImplementation(() => { order.push("original"); }) };
+    const replacement = { request: vi.fn().mockResolvedValue({ nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn().mockImplementation(() => { order.push("replacement"); }) };
     coordinator.attachBridge(session.id, original, "C:/original-authority");
     expect(() => coordinator.attachBridge(session.id, replacement, "C:/replacement-authority")).toThrowError(expect.objectContaining({ code: "godot_error" }));
     await coordinator.sceneTree(session.id, 8); expect(original.request).toHaveBeenCalledOnce(); expect(replacement.request).not.toHaveBeenCalled();
@@ -680,7 +680,7 @@ describe("RuntimeSessionCoordinator", () => {
     const bridgeClose = vi.fn().mockRejectedValueOnce(new Error("bridge busy")).mockResolvedValueOnce(undefined);
     const artifactClose = vi.fn().mockRejectedValueOnce(new Error("artifacts busy")).mockResolvedValueOnce(undefined);
     const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }), stopCurrent: vi.fn() };
-    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: bridgeClose }, root: "root", transport: "file" }), close: artifactClose };
+    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: bridgeClose }, root: "root", transport: "file" }), close: artifactClose };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any }); let id = "";
     await coordinator.integratedLaunch("normal", async sessionId => { id = sessionId; return prepared as any; });
     await expect(coordinator.stop(id)).rejects.toThrow("bridge busy"); expect(coordinator.state).toBe("failed");
@@ -694,7 +694,7 @@ describe("RuntimeSessionCoordinator", () => {
     const bridgeClose = vi.fn().mockRejectedValueOnce(new Error("bridge busy")).mockResolvedValueOnce(undefined);
     const preparedClose = vi.fn().mockResolvedValue(undefined);
     const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false, exit: { code: 9, signal: null, at: 101 } }) };
-    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: bridgeClose }, root: "root", transport: "socket" }), close: preparedClose };
+    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: bridgeClose }, root: "root", transport: "socket" }), close: preparedClose };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "m".repeat(32) });
     const session = await coordinator.integratedLaunch("normal", async () => prepared);
 
@@ -711,7 +711,7 @@ describe("RuntimeSessionCoordinator", () => {
   it("retains a prepared owner that fails after the exact process stop without retrying the process", async () => {
     const preparedClose = vi.fn().mockRejectedValueOnce(new Error("prepared busy")).mockResolvedValueOnce(undefined);
     const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }) };
-    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() }, root: "root", transport: "socket" }), close: preparedClose };
+    const prepared = { process: options, connect: vi.fn().mockResolvedValue({ attachment: { request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() }, root: "root", transport: "socket" }), close: preparedClose };
     const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => "n".repeat(32) });
     const session = await coordinator.integratedLaunch("normal", async () => prepared);
 
@@ -734,7 +734,7 @@ describe("RuntimeSessionCoordinator", () => {
       .mockRejectedValueOnce(new Error("process tree proof unavailable"))
       .mockImplementationOnce(async () => { Reflect.defineProperty(managed, "running", { value: false }); return { childId: "child", alreadyStopped: false, graceful: false, forced: true }; });
     const runner = { start: vi.fn().mockResolvedValue(managed), stop, stopCurrent: vi.fn() };
-    const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() };
+    const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() };
     const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
     const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap, runtimeClientFactory: () => client as any });
     const session = await service.launch("normal", {});
@@ -761,7 +761,7 @@ describe("RuntimeSessionCoordinator", () => {
     }) });
     const managed = processView();
     const stop = vi.fn().mockRejectedValueOnce(new Error("connect cleanup proof unavailable")).mockResolvedValueOnce({ childId: "child", alreadyStopped: false, graceful: false, forced: true });
-    const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("safe async connect failure")), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn() };
+    const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("safe async connect failure")), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn() };
     const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
     const service = createRuntimeService(config, {} as any, { runner: { start: vi.fn().mockResolvedValue(managed), stop, stopCurrent: vi.fn() } as any, bootstrap, runtimeClientFactory: () => client as any });
     await expect(service.launch("normal", {})).rejects.toThrow("safe async connect failure");
@@ -920,7 +920,7 @@ describe("RuntimeSessionCoordinator", () => {
       const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
       await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "e".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockRejectedValueOnce(new Error("bootstrap busy")).mockResolvedValueOnce(undefined) };
-      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn().mockResolvedValue(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn().mockResolvedValue(undefined) };
       const managed = processView(); const runner = { start: vi.fn().mockResolvedValue(managed), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }), stopCurrent: vi.fn() };
       const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
       const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
@@ -942,7 +942,7 @@ describe("RuntimeSessionCoordinator", () => {
       const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
       await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "k".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockResolvedValue(undefined) };
-      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn().mockRejectedValueOnce(new Error("attached bridge busy")).mockResolvedValueOnce(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockResolvedValue("socket"), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn().mockRejectedValueOnce(new Error("attached bridge busy")).mockResolvedValueOnce(undefined) };
       const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: false, graceful: true, forced: false }), stopCurrent: vi.fn() };
       const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
       const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });
@@ -965,7 +965,7 @@ describe("RuntimeSessionCoordinator", () => {
       const sessionRoot = join(root, "session"); const configPath = join(sessionRoot, "bridge-config-v1.json");
       await mkdir(sessionRoot, { recursive: true }); await writeFile(configPath, "{}");
       const bootstrap = { prepare: vi.fn().mockResolvedValue({ sessionId: "f".repeat(32), userRoot: root, sessionRoot, configPath, manifestVersion: 1, launcherResource: "res://launcher.gd", bridgeResource: "res://bridge.gd", args: ["--runtime-config", configPath] }), cleanup: vi.fn().mockResolvedValue(undefined) };
-      const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("connect failed")), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: false }), close: vi.fn().mockResolvedValue(undefined) };
+      const client = { prepare: vi.fn(), connect: vi.fn().mockRejectedValue(new Error("connect failed")), request: vi.fn().mockImplementation(async (_sessionId: string, method: string) => method === "runtime.health" ? healthResponse() : { nodes: [], truncated: { nodes: false, depth: false, bytes: false, children: false } }), close: vi.fn().mockResolvedValue(undefined) };
       const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", alreadyStopped: true, graceful: false, forced: false }), stopCurrent: vi.fn() };
       const config = resolveConfig({ GODOT_PATH: "/fake/godot", GODOT_PROJECT_PATH: "/fake/project", GODOT_MCP_TOKEN: "service-token-012345678901234567890123456789", GODOT_MCP_PORT: "42000" }, process.cwd(), process.platform);
       const service = createRuntimeService(config, {} as any, { runner: runner as any, bootstrap: bootstrap as any, runtimeClientFactory: () => client as any });

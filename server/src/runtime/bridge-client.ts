@@ -16,7 +16,11 @@ interface SecretConfig {
   addonFingerprint?: string;
   capabilities?: readonly string[];
 }
-interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
+interface Pending { method: string; resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
+
+function resultLimits(method: string) {
+  return method === "runtime.scene_tree" ? { maxNodes: 10_000, maxArrayLength: 1000 } : undefined;
+}
 
 export class RuntimeBridgeRemoteError extends Error {
   readonly bridgeCode: string;
@@ -73,10 +77,10 @@ export class RuntimeBridgeClient {
     const request = plainJson({ type: "request", version: this.secret.protocolVersion, sessionId, id, method, requestNonce, paramsJson, requestProof: proof(this.secret.token, requestLabel, sessionId, this.secret.protocolVersion, String(id), method, requestNonce, paramsJson) }) as Record<string, unknown>;
     const bytes = Buffer.from(JSON.stringify(request)); if (bytes.length > MAX_JSON_BYTES) throw new Error("Runtime bridge request exceeds bound.");
     this.published = true;
-    if (this.transport === "file") { this.filePending++; try { return await this.queuedFileRequest<T>(id, request, Date.now() + timeoutMs); } finally { this.filePending--; } }
+    if (this.transport === "file") { this.filePending++; try { return await this.queuedFileRequest<T>(id, method, request, Date.now() + timeoutMs); } finally { this.filePending--; } }
     return await new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error("Runtime bridge request deadline exceeded.")); }, timeoutMs);
-      this.pending.set(id, { resolve: value => resolve(plainJson(value) as T), reject, timer });
+      this.pending.set(id, { method, resolve: value => resolve(plainJson(value, resultLimits(method)) as T), reject, timer });
       this.socket!.write(encodeFrame(request), error => { if (error) this.rejectOne(id, new Error("Runtime bridge socket publication failed.")); });
     });
   }
@@ -116,11 +120,11 @@ export class RuntimeBridgeClient {
     if (typeof response.error === "string") pending.reject(new Error(response.error)); else { try { pending.resolve(response.result); } catch (e) { pending.reject(e as Error); } }
   }
   private rejectOne(id: number, error: Error) { const p = this.pending.get(id); if (!p) return; clearTimeout(p.timer); this.pending.delete(id); p.reject(error); }
-  private async queuedFileRequest<T>(id: number, request: object, deadline: number): Promise<T> {
+  private async queuedFileRequest<T>(id: number, method: string, request: object, deadline: number): Promise<T> {
     const previous = this.fileQueue; let release!: () => void; this.fileQueue = new Promise<void>(resolveQueue => { release = resolveQueue; });
-    await previous; try { if (this.closed) throw new Error("Runtime bridge closed."); if (Date.now() >= deadline) throw new Error("Runtime bridge request deadline exceeded."); return await this.fileRequest<T>(id, request, deadline); } finally { release(); }
+    await previous; try { if (this.closed) throw new Error("Runtime bridge closed."); if (Date.now() >= deadline) throw new Error("Runtime bridge request deadline exceeded."); return await this.fileRequest<T>(id, method, request, deadline); } finally { release(); }
   }
-  private async fileRequest<T>(id: number, request: object, deadline: number): Promise<T> {
+  private async fileRequest<T>(id: number, method: string, request: object, deadline: number): Promise<T> {
     const root = await this.canonicalFileRoot(); const final = join(root, `req-${id}.json`); const temp = join(root, `.req-${id}-${randomBytes(16).toString("hex")}.tmp`); const response = join(root, `resp-${id}.json`);
     const body = JSON.stringify(request); let handle;
     try {
@@ -139,10 +143,10 @@ export class RuntimeBridgeClient {
           if (this.secret!.protocolVersion === 2) {
             const verified = verifyV2ResponseEnvelope(stable.parsed, { token: this.secret!.token, sessionId: this.secret!.sessionId }, stable.rawText);
             if (verified.error !== undefined) throw new RuntimeBridgeRemoteError(verified.error.code, verified.error.retryable);
-            return plainJson(verified.result) as T;
+            return plainJson(verified.result, resultLimits(method)) as T;
           }
           if (typeof stable.parsed.error === "string") throw new Error(stable.parsed.error);
-          return plainJson(stable.parsed.result) as T;
+          return plainJson(stable.parsed.result, resultLimits(method)) as T;
         }
         await new Promise(r => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now())))); delay = Math.min(50, delay * 2);
       }

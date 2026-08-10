@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer as createNetServer } from "node:net";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -17,6 +18,7 @@ const godotPath = process.env.GODOT_PATH;
 const sourceProject = resolve(process.env.GODOT_PROJECT_PATH ?? "../tests/fixtures/godot_project");
 const repository = resolve("..");
 const token = "phase5-live-token-0123456789abcdef";
+interface RuntimeSceneTree { sessionId: string; nodes: Array<{ path: string; name: string; type: string; depth: number }>; truncated: { nodes: boolean; depth: boolean; bytes: boolean; children: boolean } }
 const liveDescribe = godotPath ? describe : describe.skip;
 let projectPath = sourceProject, isolated: string | undefined, editor: ChildProcess | undefined, capture: ReturnType<typeof captureBoundedOutput> | undefined, childEnvironment: NodeJS.ProcessEnv | undefined;
 let editorPort = 0, runtimePort = 0, dapPort = 0, remoteDebugPort = 0;
@@ -53,13 +55,14 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     if (first !== undefined || suiteOwners.size > 0) throw first ?? new Error("Runtime/editor cleanup ownership remains unproven; preserving staged project.");
   }, TEARDOWN_TIMEOUT_MS);
 
-  async function harness() {
+  async function harness(runtimePortForSession = runtimePort) {
     const acquired = await acquireWithCleanup(async owner => {
       const bridge = new JsonRpcClient({ url: `ws://127.0.0.1:${editorPort}`, token, logger: createLogger("error"), reconnectBaseMs: 20, reconnectMaxMs: 100 });
       owner.defer(async () => { await bridge.stop(); }); bridge.start();
       await expect.poll(() => bridge.getStatus().state, { timeout: 20_000, interval: 50 }).toBe("connected");
-      const config = resolveConfig({ GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: projectPath, GODOT_MCP_PORT: String(editorPort), GODOT_DAP_PORT: String(dapPort) }, projectPath, process.platform);
-      const runtime = createRuntimeService(config, bridge, { environment: childEnvironment!, runtimePort, remoteDebugPort }); owner.defer(() => runtime.close());
+      const config = resolveConfig({ GODOT_MCP_TOKEN: token, GODOT_PATH: godotPath, GODOT_PROJECT_PATH: projectPath, GODOT_MCP_PORT: String(editorPort), GODOT_DAP_PORT: String(dapPort), GODOT_RUNTIME_PORT: String(runtimePortForSession) }, projectPath, process.platform);
+      const environment = { ...childEnvironment!, GODOT_RUNTIME_PORT: String(runtimePortForSession) };
+      const runtime = createRuntimeService(config, bridge, { environment, runtimePort: runtimePortForSession, remoteDebugPort }); owner.defer(() => runtime.close());
       const server = createServer({ bridge, runtime, debug: runtime }); owner.defer(() => server.close());
       const client = new Client({ name: "phase5-live", version: "1" }); owner.defer(() => client.close());
       const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]);
@@ -90,13 +93,53 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
       expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2 });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 10_000 }).toContain("PHASE5_3D_READY");
-      expect(JSON.stringify(await call(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 }))).toContain("RuntimeFixture3D");
+      const tree = await call<RuntimeSceneTree>(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
+      expect(tree.sessionId).toBe(sessionId);
+      expect(tree.truncated).toEqual({ nodes: false, depth: false, bytes: false, children: false });
+      expect(tree.nodes.every(node => typeof node.path === "string" && typeof node.name === "string" && typeof node.type === "string" && Number.isInteger(node.depth) && node.depth >= 0 && node.depth <= 32)).toBe(true);
+      expect(tree.nodes).toEqual(expect.arrayContaining([
+        { path: ".", name: "RuntimeFixture3D", type: "Node3D", depth: 0 },
+        { path: "CharacterBody3D", name: "CharacterBody3D", type: "CharacterBody3D", depth: 1 },
+        { path: "CharacterBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+        { path: "StaticBody3D", name: "StaticBody3D", type: "StaticBody3D", depth: 1 },
+        { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+      ]));
       expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });
       await call(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdMs: 100 });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
       const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png" }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
       await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot)).rejects.toMatchObject({ code: "ENOENT" });
     } catch (error) { primary = error; if (error instanceof Error) { if (sessionId) try { error.message += `\nruntime: ${JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 }))}`; } catch { /* preserve primary failure */ } error.message += `\n${capture?.diagnostics()}`; } throw error; } finally { await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]); }
+  }, 45_000);
+
+  test("file fallback returns the same 3D scene-tree contract", async () => {
+    const filePort = await allocateLoopbackPort();
+    const blocker = createNetServer(socket => socket.destroy());
+    await new Promise<void>((resolveListen, reject) => { blocker.once("error", reject); blocker.listen(filePort, "127.0.0.1", () => resolveListen()); });
+    const h = await harness(filePort);
+    let sessionId: string | undefined;
+    let pid: number | undefined;
+    let primary: unknown;
+    try {
+      const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" });
+      sessionId = launch.sessionId;
+      pid = launch.pid;
+      expect(launch.bridgeTransport).toBe("file");
+      const tree = await call<RuntimeSceneTree>(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
+      expect(tree.sessionId).toBe(sessionId);
+      expect(tree.truncated).toEqual({ nodes: false, depth: false, bytes: false, children: false });
+      expect(tree.nodes).toEqual(expect.arrayContaining([
+        { path: ".", name: "RuntimeFixture3D", type: "Node3D", depth: 0 },
+        { path: "CharacterBody3D", name: "CharacterBody3D", type: "CharacterBody3D", depth: 1 },
+        { path: "StaticBody3D", name: "StaticBody3D", type: "StaticBody3D", depth: 1 },
+        { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+      ]));
+    } catch (error) {
+      primary = error;
+      throw error;
+    } finally {
+      await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, async () => { if (blocker.listening) await new Promise<void>(resolveClose => blocker.close(() => resolveClose())); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]);
+    }
   }, 45_000);
 
   test("debug run attaches, breaks, inspects local 42, steps, continues, and stops", async () => {
