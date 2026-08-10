@@ -14,6 +14,8 @@ export interface RuntimeLifecycle { close(): void | Promise<void> }
 export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number): Promise<T> }
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
 export interface RuntimeSnapshotNodeInput { readonly path: string; readonly fields: readonly string[] }
+export interface RuntimeInputReceipt { readonly inputSequence: number; readonly acceptedPhysicsFrame: number; readonly releasePhysicsFrame?: number; readonly actionState: boolean }
+export interface RuntimeWaitPhysicsResult { readonly waitedFrames: number; readonly physicsFrame: number; readonly renderFrame: number }
 export interface RuntimeOutput extends OutputPage { sessionId: string; running: boolean; exit?: ManagedProcess["exit"] }
 export interface RuntimeStopResult extends Omit<StopResult, "childId"> { sessionId: string }
 type Runner = Pick<ProcessRunner, "start" | "stop">;
@@ -206,8 +208,40 @@ export class RuntimeSessionCoordinator {
   }
 
   async input(sessionId: string, input: unknown): Promise<unknown> {
-    const raw = await this.bridgeRequest(sessionId, "runtime.input", input); if (ownBoolean(raw, "ok") !== true) throw invalidBridge();
-    return Object.freeze({ sessionId, accepted: true as const });
+    const raw = await this.bridgeRequest(sessionId, "runtime.input", input);
+    const releasePhysicsFrame = optionalOwn(raw, "releasePhysicsFrame");
+    if (releasePhysicsFrame !== undefined) ownInteger(raw, "releasePhysicsFrame", 0, Number.MAX_SAFE_INTEGER);
+    return Object.freeze({
+      sessionId,
+      accepted: true as const,
+      inputSequence: ownInteger(raw, "inputSequence", 1, Number.MAX_SAFE_INTEGER),
+      acceptedPhysicsFrame: ownInteger(raw, "acceptedPhysicsFrame", 0, Number.MAX_SAFE_INTEGER),
+      ...(releasePhysicsFrame === undefined ? {} : { releasePhysicsFrame: releasePhysicsFrame as number }),
+      actionState: ownBoolean(raw, "actionState"),
+    });
+  }
+
+  async waitPhysics(sessionId: string, frames: number): Promise<RuntimeWaitPhysicsResult & { sessionId: string }> {
+    validateWaitPhysicsFrames(frames);
+    const raw = await this.bridgeRequest(sessionId, "runtime.wait_physics", { frames });
+    const waitedFrames = ownInteger(raw, "waitedFrames", 1, 240);
+    if (waitedFrames !== frames) throw invalidBridge();
+    return Object.freeze({
+      sessionId,
+      waitedFrames,
+      physicsFrame: ownInteger(raw, "physicsFrame", 0, Number.MAX_SAFE_INTEGER),
+      renderFrame: ownInteger(raw, "renderFrame", 0, Number.MAX_SAFE_INTEGER),
+    });
+  }
+
+  async inputObserve(sessionId: string, input: unknown, waitFrames = 1, snapshotNodes: readonly RuntimeSnapshotNodeInput[] = []): Promise<unknown> {
+    validateWaitPhysicsFrames(waitFrames);
+    validateSnapshotRequest(snapshotNodes);
+    const before = await this.snapshot(sessionId, snapshotNodes);
+    const receipt = await this.input(sessionId, input);
+    const waited = await this.waitPhysics(sessionId, waitFrames);
+    const after = await this.snapshot(sessionId, snapshotNodes);
+    return Object.freeze({ sessionId, receipt, before, after, waitedPhysicsFrames: waited.waitedFrames });
   }
 
   async screenshot(sessionId: string, name?: string): Promise<unknown> {
@@ -725,6 +759,7 @@ function cloneJson(value: unknown, seen = new Set<object>(), depth = 0): unknown
 function invalidBridge(code: "response_schema_invalid" | "artifact_integrity_failed" = "response_schema_invalid") { return new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources.", Object.freeze({ bridgeCode: code })); }
 function remoteBridgeError() { return Object.assign(new Error("Runtime bridge remote rejection."), { bridgeCode: "remote_rejection", retryable: false }); }
 function invalidSnapshotArgs() { return new GodotMcpError("invalid_args", "Runtime snapshot request is invalid.", "Pass at most 16 relative node paths with at most 16 field names per node."); }
+function validateWaitPhysicsFrames(frames: number): void { if (!Number.isSafeInteger(frames) || frames < 1 || frames > 240) throw new GodotMcpError("invalid_args", "Runtime physics wait is invalid.", "Pass a whole number of physics frames from 1 to 240."); }
 function screenshotError() { return new GodotMcpError("godot_error", "Runtime screenshot verification failed.", "Capture again in a healthy session and ensure the session artifact directory is unchanged."); }
 function deadlineError() { return new GodotMcpError("timeout", "Debug launch deadline expired before launch completed.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup."); }
 function boundedTimeout(value: number | undefined, fallback: number): number { if (value === undefined || Number.isNaN(value)) return fallback; return Math.max(1, Math.min(60_000, value)); }

@@ -21,6 +21,7 @@ var _socket_body := PackedByteArray()
 var _transport := ""
 var _pending_client_nonce := ""
 var _pending_server_nonce := ""
+var _dispatch_pending := false
 
 func setup(value: Dictionary, runtime_scene: Node) -> void:
 	config = value.duplicate(true); scene = runtime_scene
@@ -30,6 +31,7 @@ func setup(value: Dictionary, runtime_scene: Node) -> void:
 
 func _process(_delta: float) -> void:
 	if config.is_empty(): return
+	if _dispatch_pending: return
 	if _transport != "file": _poll_socket()
 	if _transport == "socket": return
 	var directory := DirAccess.open(config.sessionRoot)
@@ -82,7 +84,10 @@ func _process_socket_message(parsed: Variant) -> void:
 	var id: int = int(parsed.id)
 	if id <= _last_id: return
 	_last_id = id
-	var response := _response_for_result(id, _dispatch(parsed.method, validated.params))
+	_dispatch_pending = true
+	var result: Dictionary = await _dispatch(parsed.method, validated.params)
+	_dispatch_pending = false
+	var response := _response_for_result(id, result)
 	if JSON.stringify(response).to_utf8_buffer().size() > MAX_JSON: response = _response_error(id, "internal_error", false)
 	_send_socket(response)
 
@@ -118,7 +123,9 @@ func _process_file(name: String) -> void:
 	var id: int = int(parsed.id)
 	if id <= _last_id: return
 	_last_id = id
-	var result := _dispatch(parsed.method, validated.params)
+	_dispatch_pending = true
+	var result: Dictionary = await _dispatch(parsed.method, validated.params)
+	_dispatch_pending = false
 	var response := _response_for_result(id, result)
 	var text := JSON.stringify(response)
 	if text.to_utf8_buffer().size() > MAX_JSON:
@@ -134,7 +141,7 @@ func _validated_request(request: Dictionary) -> Dictionary:
 	var id: Variant = request.get("id")
 	var valid_id: bool = (id is int or id is float) and is_finite(float(id)) and float(id) == floor(float(id)) and id > 0 and id <= 9007199254740991.0
 	var method: Variant = request.get("method"); var nonce: Variant = request.get("requestNonce"); var params_json: Variant = request.get("paramsJson"); var supplied: Variant = request.get("requestProof")
-	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.health", "runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.screenshot", "runtime.snapshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
+	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.health", "runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.input_observe", "runtime.wait_physics", "runtime.screenshot", "runtime.snapshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
 	var request_label := "robogodot-request-v2" if int(config.protocolVersion) == Manifest.PROTOCOL_VERSION else "robogodot-request-v1"
 	var expected := _proof(request_label, [str(int(id)), method, nonce, params_json])
 	if not _fixed_equal(supplied, expected): return {"ok":false}
@@ -177,9 +184,25 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 		"runtime.scene_tree": return _scene_bridge.scene_tree(scene, params)
 		"runtime.get_node": return _scene_bridge.get_node(scene, params)
 		"runtime.input": return _input_bridge.perform(params)
+		"runtime.input_observe": return await _input_observe(params)
+		"runtime.wait_physics": return await _input_bridge.wait_physics(params)
 		"runtime.screenshot": return _screenshot_bridge.capture(get_viewport(), config.sessionRoot.path_join("shots"), params)
 		"runtime.snapshot": return _snapshot_bridge.snapshot(scene, params)
 	return {"error":"method not found"}
+
+func _input_observe(params: Dictionary) -> Dictionary:
+	var input: Variant = params.get("input")
+	var snapshot_nodes: Variant = params.get("snapshotNodes")
+	var wait_frames: Variant = params.get("waitPhysicsFrames", 1)
+	if not input is Dictionary or not snapshot_nodes is Array: return {"error":"invalid observation"}
+	var before := _snapshot_bridge.snapshot(scene, {"nodes":snapshot_nodes})
+	if before.has("error"): return before
+	var receipt: Variant = _input_bridge.perform(input)
+	if receipt.has("error"): return receipt
+	var waited: Variant = await _input_bridge.wait_physics({"frames":wait_frames})
+	if waited.has("error"): return waited
+	var after := _snapshot_bridge.snapshot(scene, {"nodes":snapshot_nodes})
+	return {"receipt":receipt, "before":before, "after":after, "waitedPhysicsFrames":waited.waitedFrames}
 
 func _health() -> Dictionary:
 	var contract = preload("runtime_contract.gd")
@@ -213,6 +236,7 @@ func _fixed_equal(left: String, right: String) -> bool:
 
 func cleanup() -> void:
 	if config.is_empty(): return
+	_dispatch_pending = false
 	if _input_bridge != null: _input_bridge.release_all()
 	_drop_peer(); _server.stop()
 	var directory := DirAccess.open(config.sessionRoot)

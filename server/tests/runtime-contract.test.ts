@@ -55,7 +55,7 @@ describe("runtime v2 contract", () => {
 
   it("defines non-empty deterministic capabilities", () => {
     expect(RUNTIME_CAPABILITIES.every(value => typeof value === "string" && value.length > 0)).toBe(true);
-    expect(RUNTIME_CAPABILITIES).toEqual(["scene_tree", "get_node", "input", "screenshot", "snapshot"]);
+    expect(RUNTIME_CAPABILITIES).toEqual(["scene_tree", "get_node", "input", "input_observe", "wait_physics", "screenshot", "snapshot"]);
   });
 
   it("defines non-empty exhaustive bridge error codes", () => {
@@ -69,7 +69,7 @@ describe("runtime v2 contract", () => {
   it("computes the deterministic addon fingerprint", async () => {
     const fingerprint = await computeAddonFingerprint(ADDON_DIR);
     expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(fingerprint).toBe("d4c76980a457d4d8954b04895daf409e33ea0dc03e464d02f432d2441af50d44");
+    expect(fingerprint).toBe("0e781e13d0dbeb49d65e3c701f4493769292bca18e5c5a81066fc05c6e217dc0");
   });
 
   it("rejects v1 when validating the v2 protocol contract", () => {
@@ -81,9 +81,9 @@ describe("runtime v2 contract", () => {
     const health = {
       manifestVersion: 2,
       protocolVersion: 2,
-      addonFingerprint: "d4c76980a457d4d8954b04895daf409e33ea0dc03e464d02f432d2441af50d44",
+      addonFingerprint: "0e781e13d0dbeb49d65e3c701f4493769292bca18e5c5a81066fc05c6e217dc0",
       engine: { major: 4, minor: 5, patch: 0, status: "stable" },
-      capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true, snapshot: true },
+      capabilities: { scene_tree: true, get_node: true, input: true, input_observe: true, wait_physics: true, screenshot: true, snapshot: true },
       physicsFrame: 11,
       renderFrame: 12,
     };

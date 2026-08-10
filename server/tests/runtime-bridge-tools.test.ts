@@ -27,16 +27,18 @@ async function coordinatorHarness(root: string, request: (session: string, metho
 function errorPayload(result: any) { expect(result.isError).toBe(true); expect(result.structuredContent).toBeUndefined(); return JSON.parse(result.content[0].text); }
 
 describe("public runtime bridge tools", () => {
-  it("registers seven reviewed tools after process tools with exact annotations", async () => {
+  it("registers nine reviewed tools after process tools with exact annotations", async () => {
     const h = await harness(base()); try {
       const tools = (await h.client.listTools()).tools.filter(t => t.name.startsWith("godot_runtime_"));
-      expect(tools.map(t => t.name)).toEqual(["godot_runtime_status", "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_snapshot", "godot_runtime_input", "godot_runtime_screenshot", "godot_runtime_events"]);
+      expect(tools.map(t => t.name)).toEqual(["godot_runtime_status", "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_snapshot", "godot_runtime_input", "godot_runtime_input_observe", "godot_runtime_wait_physics", "godot_runtime_screenshot", "godot_runtime_events"]);
       expect(tools.map(t => t.annotations)).toEqual([
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       ]);
@@ -56,7 +58,7 @@ describe("public runtime bridge tools", () => {
   });
   it("dispatches bounded inputs and publishes exact normalized own-data outputs", async () => {
     const inherited = Object.create({ token: "leak" }); Object.assign(inherited, { sessionId: SESSION, nodes: [{ path: ".", name: "Root", type: "Node", depth: 0, extra: true }], truncated: { nodes: false, depth: true, bytes: false, children: false }, extra: true });
-    const runtime = { ...base(), sceneTree: vi.fn().mockResolvedValue(inherited), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: { name: "Root" }, omittedProperties: ["script"], secret: "leak" }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 8, height: 6, bytes: 80, sha256: "b".repeat(64), format: "png" }) };
+    const runtime = { ...base(), sceneTree: vi.fn().mockResolvedValue(inherited), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: { name: "Root" }, omittedProperties: ["script"], secret: "leak" }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true, inputSequence: 1, acceptedPhysicsFrame: 1, actionState: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 8, height: 6, bytes: 80, sha256: "b".repeat(64), format: "png" }) };
     const h = await harness(runtime); try {
       for (const [name, arguments_] of [
         ["godot_runtime_scene_tree", { sessionId: SESSION, maxDepth: 4 }],
@@ -89,7 +91,7 @@ describe("public runtime bridge tools", () => {
   });
 
   it("accepts exactly 256 UTF-8 bytes and rejects byte 257 for bridge names", async () => {
-    const runtime = { ...base(), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: {}, omittedProperties: [] }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 1, height: 1, bytes: 24, sha256: "b".repeat(64), format: "png" }) };
+    const runtime = { ...base(), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: {}, omittedProperties: [] }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true, inputSequence: 1, acceptedPhysicsFrame: 1, actionState: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 1, height: 1, bytes: 24, sha256: "b".repeat(64), format: "png" }) };
     const h = await harness(runtime); try {
       const property256 = "é".repeat(128), action256 = "é".repeat(128), screenshot256 = `${"é".repeat(126)}.png`;
       for (const [name, args] of [["godot_runtime_get_node", { sessionId: SESSION, path: ".", properties: [property256] }], ["godot_runtime_input", { sessionId: SESSION, kind: "action", action: action256, mode: "press" }], ["godot_runtime_screenshot", { sessionId: SESSION, name: screenshot256 }]] as const) expect((await h.client.callTool({ name, arguments: args as any })).isError).not.toBe(true);

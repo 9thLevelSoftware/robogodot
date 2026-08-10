@@ -117,11 +117,16 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       ]) });
       const custom = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: ".", fields: ["jump_count", "position"] }] });
       expect(custom.nodes[0].values).toEqual({ position: { type: "Vector3", x: 0, y: 0, z: 0 } });
+      const waited = await call<any>(h.client, "godot_runtime_wait_physics", { sessionId, frames: 2 });
+      expect(waited).toMatchObject({ sessionId, waitedFrames: 2, physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
+      const observed = await call<any>(h.client, "godot_runtime_input_observe", { sessionId, input: { kind: "action", action: "phase5_3d_jump", mode: "release" }, waitPhysicsFrames: 1, snapshotNodes: [{ path: "CharacterBody3D", fields: ["position", "velocity"] }] });
+      expect(observed).toMatchObject({ sessionId, receipt: { sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), actionState: false }, waitedPhysicsFrames: 1, before: { sessionId, physicsFrame: expect.any(Number) }, after: { sessionId, physicsFrame: expect.any(Number) } });
       const missing = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "MissingNode", fields: ["position"] }] } });
       expect(missing.isError).toBe(true);
       const escaped = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "../escape", fields: ["position"] }] } });
       expect(escaped.isError).toBe(true);
-      await call(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdMs: 100 });
+      const inputReceipt = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 2 });
+      expect(inputReceipt).toMatchObject({ sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), releasePhysicsFrame: inputReceipt.acceptedPhysicsFrame + 2, actionState: true });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
       const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png" }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
       await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot)).rejects.toMatchObject({ code: "ENOENT" });
