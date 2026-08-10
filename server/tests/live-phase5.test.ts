@@ -115,6 +115,15 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
         { path: "StaticBody3D", class: "StaticBody3D", values: { collision_layer: 1, collision_mask: 1 } },
         { path: "StaticBody3D/CollisionShape3D", class: "CollisionShape3D", values: { disabled: false } },
       ]) });
+      const probeVector = (x: number, y: number, z: number) => ({ type: "Vector3", x, y, z });
+      const probeTransform = (origin = probeVector(0, 0, 0)) => ({ type: "Transform3D", basis: { x: probeVector(1, 0, 0), y: probeVector(0, 1, 0), z: probeVector(0, 0, 1) }, origin });
+      const rayProbe = await call<any>(h.client, "godot_runtime_physics_probe", { sessionId, type: "ray", from: probeVector(0, 2, 0), to: probeVector(0, -1, 0), collision_mask: 1, exclude: ["CharacterBody3D"] });
+      expect(rayProbe).toMatchObject({ sessionId, hit: true, collider_path: "StaticBody3D", collider_class: "StaticBody3D", shape_index: 0, point: { type: "Vector3" }, normal: { type: "Vector3", y: 1 } });
+      const overlapProbe = await call<any>(h.client, "godot_runtime_physics_probe", { sessionId, type: "overlap_box", transform: probeTransform(), half_extents: probeVector(4, 0.2, 4), collision_mask: 1 });
+      expect(overlapProbe.results).toEqual(expect.arrayContaining([expect.objectContaining({ collider_path: "StaticBody3D", collider_class: "StaticBody3D" })]));
+      expect(overlapProbe.results.length).toBeLessThanOrEqual(32);
+      const bodyProbe = await call<any>(h.client, "godot_runtime_physics_probe", { sessionId, type: "body_state", path: "StaticBody3D" });
+      expect(bodyProbe).toMatchObject({ sessionId, collision_layer: 1, collision_mask: 1, shapes: [{ shape_type: "BoxShape3D", disabled: false, transform: { type: "Transform3D" } }] });
       const custom = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: ".", fields: ["jump_count", "position"] }] });
       expect(custom.nodes[0].values).toEqual({ position: { type: "Vector3", x: 0, y: 0, z: 0 } });
       const waited = await call<any>(h.client, "godot_runtime_wait_physics", { sessionId, frames: 2 });

@@ -14,6 +14,12 @@ export interface RuntimeLifecycle { close(): void | Promise<void> }
 export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number): Promise<T> }
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
 export interface RuntimeSnapshotNodeInput { readonly path: string; readonly fields: readonly string[] }
+export interface RuntimePhysicsVector3 { readonly type: "Vector3"; readonly x: number; readonly y: number; readonly z: number }
+export interface RuntimePhysicsTransform3D { readonly type: "Transform3D"; readonly basis: { readonly x: RuntimePhysicsVector3; readonly y: RuntimePhysicsVector3; readonly z: RuntimePhysicsVector3 }; readonly origin: RuntimePhysicsVector3 }
+export type RuntimePhysicsProbe =
+  | { readonly type: "ray"; readonly from: RuntimePhysicsVector3; readonly to: RuntimePhysicsVector3; readonly collision_mask?: number; readonly exclude?: readonly string[] }
+  | { readonly type: "overlap_box"; readonly transform: RuntimePhysicsTransform3D; readonly half_extents: RuntimePhysicsVector3; readonly collision_mask?: number }
+  | { readonly type: "body_state"; readonly path: string };
 export interface RuntimeInputReceipt { readonly inputSequence: number; readonly acceptedPhysicsFrame: number; readonly releasePhysicsFrame?: number; readonly actionState: boolean }
 export interface RuntimeWaitPhysicsResult { readonly waitedFrames: number; readonly physicsFrame: number; readonly renderFrame: number }
 export interface RuntimeOutput extends OutputPage { sessionId: string; running: boolean; exit?: ManagedProcess["exit"] }
@@ -205,6 +211,12 @@ export class RuntimeSessionCoordinator {
     const physicsFrame = ownInteger(raw, "physicsFrame", 0, Number.MAX_SAFE_INTEGER);
     const renderFrame = ownInteger(raw, "renderFrame", 0, Number.MAX_SAFE_INTEGER);
     return Object.freeze({ sessionId, nodes: Object.freeze(normalized), physicsFrame, renderFrame });
+  }
+
+  async physicsProbe(sessionId: string, probe: RuntimePhysicsProbe): Promise<unknown> {
+    validatePhysicsProbeRequest(probe);
+    const raw = await this.bridgeRequest(sessionId, "runtime.physics_probe", probe);
+    return normalizePhysicsProbeResult(sessionId, raw);
   }
 
   async input(sessionId: string, input: unknown): Promise<unknown> {
@@ -699,6 +711,90 @@ function snapshot(owned: OwnedSession): RuntimeSessionSnapshot {
 function redactRuntimeSecret(value: string, secret: string): string { return secret.length > 0 ? value.replaceAll(secret, "[redacted]") : value; }
 function invalidSession() { return new GodotMcpError("invalid_args", "Unknown, stale, or unavailable runtime session.", "Pass the active session ID and retry only while that session is running."); }
 function runtimeError(message: string, hint: string) { return new GodotMcpError("godot_error", message, hint); }
+function validatePhysicsProbeRequest(probe: RuntimePhysicsProbe): void {
+  if (!probe || typeof probe !== "object" || Array.isArray(probe)) throw invalidPhysicsProbeArgs();
+  const value = probe as Record<string, unknown>;
+  if (value.type === "ray") {
+    validatePhysicsVector(value.from); validatePhysicsVector(value.to);
+    const from = value.from as RuntimePhysicsVector3; const to = value.to as RuntimePhysicsVector3;
+    if (Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z) > 10_000) throw invalidPhysicsProbeArgs();
+    validatePhysicsCollisionMask(value.collision_mask);
+    const exclude = value.exclude ?? [];
+    if (!Array.isArray(exclude) || exclude.length > 32 || exclude.some(path => typeof path !== "string" || !isRelativeSnapshotPath(path))) throw invalidPhysicsProbeArgs();
+    return;
+  }
+  if (value.type === "overlap_box") {
+    validatePhysicsTransform(value.transform); validatePhysicsVector(value.half_extents); validatePhysicsCollisionMask(value.collision_mask);
+    const halfExtents = value.half_extents as RuntimePhysicsVector3;
+    if ([halfExtents.x, halfExtents.y, halfExtents.z].some(component => component < 0.01 || component > 1000)) throw invalidPhysicsProbeArgs();
+    return;
+  }
+  if (value.type === "body_state" && typeof value.path === "string" && isRelativeSnapshotPath(value.path)) return;
+  throw invalidPhysicsProbeArgs();
+}
+function validatePhysicsVector(value: unknown): asserts value is RuntimePhysicsVector3 {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidPhysicsProbeArgs();
+  const record = value as Record<string, unknown>;
+  if (record.type !== "Vector3" || typeof record.x !== "number" || !Number.isFinite(record.x) || typeof record.y !== "number" || !Number.isFinite(record.y) || typeof record.z !== "number" || !Number.isFinite(record.z)) throw invalidPhysicsProbeArgs();
+}
+function validatePhysicsTransform(value: unknown): asserts value is RuntimePhysicsTransform3D {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidPhysicsProbeArgs();
+  const record = value as Record<string, unknown>; const basis = record.basis;
+  if (record.type !== "Transform3D" || !basis || typeof basis !== "object" || Array.isArray(basis)) throw invalidPhysicsProbeArgs();
+  const basisRecord = basis as Record<string, unknown>;
+  validatePhysicsVector(basisRecord.x); validatePhysicsVector(basisRecord.y); validatePhysicsVector(basisRecord.z); validatePhysicsVector(record.origin);
+}
+function validatePhysicsCollisionMask(value: unknown): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > 0xffffffff)) throw invalidPhysicsProbeArgs();
+}
+function normalizePhysicsProbeResult(sessionId: string, raw: unknown): unknown {
+  const hit = optionalOwn(raw, "hit");
+  if (hit !== undefined) {
+    const output: Record<string, unknown> = { sessionId, hit: ownBoolean(raw, "hit") };
+    if (output.hit) {
+      output.point = normalizePhysicsVector(optionalOwn(raw, "point"));
+      output.normal = normalizePhysicsVector(optionalOwn(raw, "normal"));
+      output.collider_class = ownString(raw, "collider_class", 256);
+      output.collider_instance_id = ownInteger(raw, "collider_instance_id", 1, Number.MAX_SAFE_INTEGER);
+      const path = optionalOwn(raw, "collider_path");
+      if (path !== undefined) { if (typeof path !== "string" || !isRelativeSnapshotPath(path)) throw invalidBridge(); output.collider_path = path; }
+      output.shape_index = ownInteger(raw, "shape_index", 0, 0x7fffffff);
+    }
+    return Object.freeze(output);
+  }
+  const rawResults = optionalOwn(raw, "results");
+  if (rawResults !== undefined) {
+    const results = ownArray(raw, "results").slice(0, 32).map(normalizePhysicsCollider);
+    return Object.freeze({ sessionId, results: Object.freeze(results) });
+  }
+  const shapes = ownArray(raw, "shapes").slice(0, 32).map(normalizePhysicsShape);
+  return Object.freeze({
+    sessionId,
+    collision_layer: ownInteger(raw, "collision_layer", 0, 0xffffffff),
+    collision_mask: ownInteger(raw, "collision_mask", 0, 0xffffffff),
+    shapes: Object.freeze(shapes),
+  });
+}
+function normalizePhysicsVector(value: unknown): Readonly<RuntimePhysicsVector3> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || optionalOwn(value, "type") !== "Vector3") throw invalidBridge();
+  return Object.freeze({ type: "Vector3", x: snapshotNumber(value, "x"), y: snapshotNumber(value, "y"), z: snapshotNumber(value, "z") });
+}
+function normalizePhysicsTransform(value: unknown): Readonly<RuntimePhysicsTransform3D> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || optionalOwn(value, "type") !== "Transform3D") throw invalidBridge();
+  const basis = ownRecord(value, "basis");
+  return Object.freeze({ type: "Transform3D", basis: Object.freeze({ x: normalizePhysicsVector(optionalOwn(basis, "x")), y: normalizePhysicsVector(optionalOwn(basis, "y")), z: normalizePhysicsVector(optionalOwn(basis, "z")) }), origin: normalizePhysicsVector(optionalOwn(value, "origin")) });
+}
+function normalizePhysicsCollider(value: unknown): Readonly<Record<string, unknown>> {
+  const output: Record<string, unknown> = { collider_class: ownString(value, "collider_class", 256), collider_instance_id: ownInteger(value, "collider_instance_id", 1, Number.MAX_SAFE_INTEGER) };
+  const path = optionalOwn(value, "collider_path");
+  if (path !== undefined) { if (typeof path !== "string" || !isRelativeSnapshotPath(path)) throw invalidBridge(); output.collider_path = path; }
+  return Object.freeze(output);
+}
+function normalizePhysicsShape(value: unknown): Readonly<Record<string, unknown>> {
+  const transform = optionalOwn(value, "transform");
+  return Object.freeze({ shape_type: ownString(value, "shape_type", 256), disabled: ownBoolean(value, "disabled"), ...(transform === undefined ? {} : { transform: normalizePhysicsTransform(transform) }) });
+}
+function invalidPhysicsProbeArgs() { return new GodotMcpError("invalid_args", "Runtime physics probe request is invalid.", "Pass a bounded ray, overlap_box, or body_state query with finite contained values."); }
 function degradedDap(owned: OwnedSession, status: DapClientStatus) { return new GodotMcpError("not_connected", "Godot debug adapter attachment failed; the process and runtime bridge remain active.", "Use the returned sessionId with runtime bridge, output, or stop tools.", Object.freeze({ sessionId: owned.id, state: "running", pid: owned.process!.pid, ...(owned.bridgeTransport ? { bridgeTransport: owned.bridgeTransport } : {}), ...(status.degradation ? { degradation: status.degradation } : {}) })); }
 async function cleanup(value: RuntimeLifecycle | undefined, failures: unknown[], redact: (error: unknown) => Error = error => error instanceof Error ? error : new Error(String(error))): Promise<boolean> { if (!value) return true; try { await value.close(); return true; } catch (error) { failures.push(redact(error)); return false; } }
 function optionalOwn(value: unknown, key: string): unknown { if (!value || typeof value !== "object") return undefined; let descriptor: PropertyDescriptor | undefined; try { descriptor = Object.getOwnPropertyDescriptor(value, key); } catch { throw invalidBridge(); } if (!descriptor) return undefined; if (!("value" in descriptor)) throw invalidBridge(); return descriptor.value; }

@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { GodotMcpError } from "../errors.js";
 import { registerTool, type ToolDefinition } from "../registry.js";
-import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeSnapshotNodeInput, RuntimeStopResult } from "../runtime/session.js";
+import type { RuntimeMode, RuntimeOutput, RuntimePhysicsProbe, RuntimeSessionSnapshot, RuntimeSnapshotNodeInput, RuntimeStopResult } from "../runtime/session.js";
 import type { DiagnosticPage } from "../runtime/diagnostics.js";
 import { validateHealthResponse, type RuntimeHealthResponse } from "../runtime/contract.js";
 
@@ -17,6 +17,7 @@ export interface RuntimeToolService {
   sceneTree?(sessionId: string, maxDepth: number): Promise<unknown>;
   getNode?(sessionId: string, path: string, properties: string[]): Promise<unknown>;
   snapshot?(sessionId: string, nodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown>;
+  physicsProbe?(sessionId: string, probe: RuntimePhysicsProbe): Promise<unknown>;
   input?(sessionId: string, input: RuntimeInput): Promise<unknown>;
   inputObserve?(sessionId: string, input: RuntimeInput, waitPhysicsFrames: number, snapshotNodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown>;
   waitPhysics?(sessionId: string, frames: number): Promise<unknown>;
@@ -62,6 +63,10 @@ const inputSchema = z.object({ ...bridgeBase, ...inputFields }).strict().superRe
 const inputObserveInput = z.object({ ...bridgeBase, input: inputPayloadSchema, waitPhysicsFrames: z.number().int().min(1).max(240).default(1), snapshotNodes: z.array(z.object({ path: snapshotPath, fields: z.array(snapshotField).max(16) }).strict()).max(16) }).strict();
 const waitPhysicsInput = z.object({ ...bridgeBase, frames: z.number().int().min(1).max(240) }).strict();
 const screenshotInput = z.object({ ...bridgeBase, name: utf8(256).regex(/^(?!.*\.\.)(?!.*[\\/])[^\\/]+\.png$/).optional() }).strict();
+const physicsVector3 = z.object({ type: z.literal("Vector3"), x: z.number().finite(), y: z.number().finite(), z: z.number().finite() }).strict();
+const physicsTransform3d = z.object({ type: z.literal("Transform3D"), basis: z.object({ x: physicsVector3, y: physicsVector3, z: physicsVector3 }).strict(), origin: physicsVector3 }).strict();
+const physicsCollisionMask = z.number().int().min(0).max(0xffffffff).default(0xffffffff);
+const physicsProbeInput = z.object({ ...bridgeBase, type: z.enum(["ray", "overlap_box", "body_state"]), from: physicsVector3.optional(), to: physicsVector3.optional(), collision_mask: physicsCollisionMask.optional(), exclude: z.array(snapshotPath).max(32).optional(), transform: physicsTransform3d.optional(), half_extents: physicsVector3.optional(), path: snapshotPath.optional() }).strict();
 const nodeRecord = z.object({ path: nodePath, name: utf8(256), type: utf8(256), depth: z.number().int().min(0).max(32) }).strict();
 const truncationSchema = z.object({ nodes: z.boolean(), depth: z.boolean(), bytes: z.boolean(), children: z.boolean() }).strict();
 const treeOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(nodeRecord).max(1000), truncated: truncationSchema }).strict();
@@ -75,7 +80,10 @@ const inputOutput = inputReceiptOutput;
 const waitPhysicsOutput = z.object({ sessionId: bridgeSessionId, waitedFrames: z.number().int().safe().min(1).max(240), physicsFrame: z.number().int().safe().min(0), renderFrame: z.number().int().safe().min(0) }).strict();
 const inputObserveOutput = z.object({ sessionId: bridgeSessionId, receipt: inputReceiptOutput, before: snapshotOutput, after: snapshotOutput, waitedPhysicsFrames: z.number().int().safe().min(1).max(240) }).strict();
 const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png") }).strict();
-const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), input_observe: z.literal(true), wait_physics: z.literal(true), screenshot: z.literal(true), snapshot: z.literal(true) }).strict();
+const physicsCollider = z.object({ collider_path: snapshotPath.optional(), collider_class: utf8(256).min(1), collider_instance_id: z.number().int().safe().positive() }).strict();
+const physicsShape = z.object({ shape_type: utf8(256).min(1), disabled: z.boolean(), transform: physicsTransform3d.optional() }).strict();
+const physicsProbeOutput = z.object({ sessionId: bridgeSessionId, hit: z.boolean().optional(), point: physicsVector3.optional(), normal: physicsVector3.optional(), collider_path: snapshotPath.optional(), collider_class: utf8(256).min(1).optional(), collider_instance_id: z.number().int().safe().positive().optional(), shape_index: z.number().int().safe().min(0).optional(), results: z.array(physicsCollider).max(32).optional(), collision_layer: z.number().int().safe().min(0).max(0xffffffff).optional(), collision_mask: z.number().int().safe().min(0).max(0xffffffff).optional(), shapes: z.array(physicsShape).max(32).optional() }).strict();
+const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), input_observe: z.literal(true), wait_physics: z.literal(true), screenshot: z.literal(true), snapshot: z.literal(true), physics_probe: z.literal(true) }).strict();
 const healthOutput = z.object({ sessionId: bridgeSessionId, ready: z.literal(true), manifestVersion: z.literal(2), protocolVersion: z.literal(2), addonFingerprint: z.string().regex(/^[a-f0-9]{64}$/), engine: z.object({ major: z.number().int().nonnegative(), minor: z.number().int().nonnegative(), patch: z.number().int().nonnegative(), status: utf8(128).min(1) }).strict(), capabilities: healthCapabilities, physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 
 const unavailable = (): never => { throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Configure Godot and the runtime session coordinator before using process tools."); };
@@ -102,6 +110,8 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; path: string; properties: string[] }) => normalizeNode(await bridgeOperation(service, service.getNode)(input.sessionId, input.path, input.properties)) });
   registerRuntimeTool({ name: "godot_runtime_snapshot", description: "Read bounded typed built-in runtime observations without executing project code.", inputSchema: snapshotInput, outputSchema: snapshotOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; nodes: RuntimeSnapshotNodeInput[] }) => normalizeSnapshot(await bridgeOperation(service, service.snapshot)(input.sessionId, input.nodes)) });
+  registerRuntimeTool({ name: "godot_runtime_physics_probe", description: "Run one bounded collision ray, box-overlap, or collision-body-state probe on the next physics tick.", inputSchema: physicsProbeInput, outputSchema: physicsProbeOutput,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: any) => normalizePhysicsProbe(await bridgeOperation(service, service.physicsProbe)(input.sessionId, validatePhysicsToolInput(input))) });
   registerRuntimeTool({ name: "godot_runtime_input", description: "Inject one bounded named action, key, or mouse-button operation with a deterministic physics-frame receipt.", inputSchema, outputSchema: inputOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (value: any) => normalizeInput(await bridgeOperation(service, service.input)(value.sessionId, inputPayload(value))) });
   registerRuntimeTool({ name: "godot_runtime_input_observe", description: "Inject one bounded input and observe before/after runtime snapshots across a bounded physics-frame receipt.", inputSchema: inputObserveInput, outputSchema: inputObserveOutput,
@@ -147,6 +157,37 @@ function normalizeDiagnostics(value: unknown) {
 function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth"), bytes: own(truncation, "bytes"), children: own(truncation, "children") } }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
 function normalizeSnapshot(value: unknown) { const nodes = dataArray(own(value, "nodes"), 16); return parsed(snapshotOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), class: own(item, "class"), values: copyJsonObject(own(item, "values"), new Set(), 0) })), physicsFrame: own(value, "physicsFrame"), renderFrame: own(value, "renderFrame") }); }
+function normalizePhysicsProbe(value: unknown): Record<string, unknown> {
+  const hit = optionalOwn(value, "hit");
+  if (hit !== undefined) {
+    const point = optionalOwn(value, "point"); const normal = optionalOwn(value, "normal"); const colliderPath = optionalOwn(value, "collider_path"); const colliderClass = optionalOwn(value, "collider_class"); const colliderId = optionalOwn(value, "collider_instance_id"); const shapeIndex = optionalOwn(value, "shape_index");
+    return parsed(physicsProbeOutput, { sessionId: own(value, "sessionId"), hit: own(value, "hit"), ...(point === undefined ? {} : { point: normalizePhysicsVector(point) }), ...(normal === undefined ? {} : { normal: normalizePhysicsVector(normal) }), ...(colliderPath === undefined ? {} : { collider_path: colliderPath }), ...(colliderClass === undefined ? {} : { collider_class: colliderClass }), ...(colliderId === undefined ? {} : { collider_instance_id: colliderId }), ...(shapeIndex === undefined ? {} : { shape_index: shapeIndex }) });
+  }
+  const results = optionalOwn(value, "results");
+  if (results !== undefined) return parsed(physicsProbeOutput, { sessionId: own(value, "sessionId"), results: dataArray(results, 1000).slice(0, 32).map(normalizePhysicsCollider) });
+  const shapes = dataArray(own(value, "shapes"), 1000).slice(0, 32).map(item => { const transform = optionalOwn(item, "transform"); return { shape_type: own(item, "shape_type"), disabled: own(item, "disabled"), ...(transform === undefined ? {} : { transform: normalizePhysicsTransform(transform) }) }; });
+  return parsed(physicsProbeOutput, { sessionId: own(value, "sessionId"), collision_layer: own(value, "collision_layer"), collision_mask: own(value, "collision_mask"), shapes });
+}
+function normalizePhysicsVector(value: unknown) { if (!value || typeof value !== "object" || Array.isArray(value) || optionalOwn(value, "type") !== "Vector3") throw malformed(); return { type: "Vector3" as const, x: finiteNumber(value, "x"), y: finiteNumber(value, "y"), z: finiteNumber(value, "z") }; }
+function normalizePhysicsTransform(value: unknown) { if (!value || typeof value !== "object" || Array.isArray(value) || optionalOwn(value, "type") !== "Transform3D") throw malformed(); const basis = own(value, "basis"); return { type: "Transform3D" as const, basis: { x: normalizePhysicsVector(own(basis, "x")), y: normalizePhysicsVector(own(basis, "y")), z: normalizePhysicsVector(own(basis, "z")) }, origin: normalizePhysicsVector(own(value, "origin")) }; }
+function normalizePhysicsCollider(value: unknown) { const path = optionalOwn(value, "collider_path"); return { ...(path === undefined ? {} : { collider_path: path }), collider_class: own(value, "collider_class"), collider_instance_id: own(value, "collider_instance_id") }; }
+function finiteNumber(value: unknown, key: string): number { const result = own(value, key); if (typeof result !== "number" || !Number.isFinite(result)) throw malformed(); return result; }
+function validatePhysicsToolInput(value: any): RuntimePhysicsProbe {
+  const probe = physicsPayload(value) as any;
+  if (probe.type === "ray") {
+    if (!probe.from || !probe.to || Math.hypot(probe.to.x - probe.from.x, probe.to.y - probe.from.y, probe.to.z - probe.from.z) > 10_000) throw new GodotMcpError("invalid_args", "Runtime physics probe request is invalid.", "Keep a ray within 10000 units.");
+    if (probe.exclude && (!Array.isArray(probe.exclude) || probe.exclude.some((path: unknown) => typeof path !== "string" || !isPhysicsRelativePath(path)))) throw new GodotMcpError("invalid_args", "Runtime physics probe request is invalid.", "Pass only contained relative exclude paths.");
+    return probe as RuntimePhysicsProbe;
+  }
+  if (probe.type === "overlap_box") {
+    const half = probe.half_extents;
+    if (!half || [half.x, half.y, half.z].some((component: unknown) => typeof component !== "number" || !Number.isFinite(component) || component < 0.01 || component > 1000)) throw new GodotMcpError("invalid_args", "Runtime physics probe request is invalid.", "Keep every overlap half extent between 0.01 and 1000.");
+    return probe as RuntimePhysicsProbe;
+  }
+  if (probe.type === "body_state" && typeof probe.path === "string" && isPhysicsRelativePath(probe.path)) return probe as RuntimePhysicsProbe;
+  throw new GodotMcpError("invalid_args", "Runtime physics probe request is invalid.", "Pass a ray, overlap_box, or body_state query.");
+}
+function isPhysicsRelativePath(value: string): boolean { return value.length > 0 && Buffer.byteLength(value, "utf8") <= 1024 && value !== "." ? !value.startsWith("/") && !value.includes("\\") && !value.includes(":") && value.split("/").every(part => part.length > 0 && part !== "." && part !== "..") : value === "."; }
 function normalizeInput(value: unknown) {
   const releasePhysicsFrame = optionalOwn(value, "releasePhysicsFrame");
   return parsed(inputOutput, { sessionId: own(value, "sessionId"), accepted: own(value, "accepted"), inputSequence: own(value, "inputSequence"), acceptedPhysicsFrame: own(value, "acceptedPhysicsFrame"), ...(releasePhysicsFrame === undefined ? {} : { releasePhysicsFrame }), actionState: own(value, "actionState") });
@@ -158,6 +199,7 @@ function normalizeHealth(sessionId: string, value: unknown) {
   return parsed(healthOutput, { sessionId, ready: true, ...health });
 }
 function normalizeScreenshot(value: unknown) { return parsed(screenshotOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), absolutePath: own(value, "absolutePath"), width: own(value, "width"), height: own(value, "height"), bytes: own(value, "bytes"), sha256: own(value, "sha256"), format: own(value, "format") }); }
+function physicsPayload(value: any): RuntimePhysicsProbe { const { sessionId: _sessionId, ...probe } = value; return probe as RuntimePhysicsProbe; }
 function optionalOwn(value: unknown, key: string): unknown { let descriptor: PropertyDescriptor | undefined; try { descriptor = (typeof value === "object" && value !== null) ? Object.getOwnPropertyDescriptor(value, key) : undefined; } catch { throw malformed(); } if (!descriptor) return undefined; if (!("value" in descriptor)) throw malformed(); return descriptor.value; }
 function malformed() { return new GodotMcpError("godot_error", "Runtime service returned an invalid response.", "Check that the runtime coordinator and MCP server versions are compatible."); }
 function bridgeOperation<T extends (...args: any[]) => Promise<unknown>>(owner: RuntimeToolService, operation: T | undefined): T { if (!operation) throw new GodotMcpError("not_connected", "The runtime bridge is not configured.", "Launch a runtime session with an attached bridge before using runtime bridge tools."); return operation.bind(owner) as T; }

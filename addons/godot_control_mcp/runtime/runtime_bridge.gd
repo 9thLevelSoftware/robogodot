@@ -5,6 +5,7 @@ const SceneBridge = preload("scene_bridge.gd")
 const InputBridge = preload("input_bridge.gd")
 const ScreenshotBridge = preload("screenshot_bridge.gd")
 const SnapshotBridge = preload("snapshot_bridge.gd")
+const PhysicsProbeBridge = preload("physics_probe_bridge.gd")
 const MAX_JSON := 128 * 1024
 var config: Dictionary
 var scene: Node
@@ -13,6 +14,7 @@ var _scene_bridge := SceneBridge.new()
 var _input_bridge: Node
 var _screenshot_bridge := ScreenshotBridge.new()
 var _snapshot_bridge := SnapshotBridge.new()
+var _physics_probe_bridge := PhysicsProbeBridge.new()
 var _server := TCPServer.new()
 var _peer: StreamPeerTCP
 var _socket_authenticated := false
@@ -141,7 +143,7 @@ func _validated_request(request: Dictionary) -> Dictionary:
 	var id: Variant = request.get("id")
 	var valid_id: bool = (id is int or id is float) and is_finite(float(id)) and float(id) == floor(float(id)) and id > 0 and id <= 9007199254740991.0
 	var method: Variant = request.get("method"); var nonce: Variant = request.get("requestNonce"); var params_json: Variant = request.get("paramsJson"); var supplied: Variant = request.get("requestProof")
-	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.health", "runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.input_observe", "runtime.wait_physics", "runtime.screenshot", "runtime.snapshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
+	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.health", "runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.input_observe", "runtime.wait_physics", "runtime.screenshot", "runtime.snapshot", "runtime.physics_probe"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
 	var request_label := "robogodot-request-v2" if int(config.protocolVersion) == Manifest.PROTOCOL_VERSION else "robogodot-request-v1"
 	var expected := _proof(request_label, [str(int(id)), method, nonce, params_json])
 	if not _fixed_equal(supplied, expected): return {"ok":false}
@@ -188,6 +190,7 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 		"runtime.wait_physics": return await _input_bridge.wait_physics(params)
 		"runtime.screenshot": return _screenshot_bridge.capture(get_viewport(), config.sessionRoot.path_join("shots"), params)
 		"runtime.snapshot": return _snapshot_bridge.snapshot(scene, params)
+		"runtime.physics_probe": return await _physics_probe_bridge.probe(scene, params)
 	return {"error":"method not found"}
 
 func _input_observe(params: Dictionary) -> Dictionary:

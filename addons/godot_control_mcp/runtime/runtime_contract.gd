@@ -2,10 +2,10 @@ extends RefCounted
 
 const MANIFEST_VERSION := 2
 const PROTOCOL_VERSION := 2
-const ADDON_FINGERPRINT := "0e781e13d0dbeb49d65e3c701f4493769292bca18e5c5a81066fc05c6e217dc0"
+const ADDON_FINGERPRINT := "7dd1e5308a6293c6a9e5a3be15c4be659d871ab6800cc7bffcf8d3188404eb83"
 
 const CAPABILITIES: Array[String] = [
-	"scene_tree", "get_node", "input", "input_observe", "wait_physics", "screenshot", "snapshot",
+	"scene_tree", "get_node", "input", "input_observe", "wait_physics", "screenshot", "snapshot", "physics_probe",
 ]
 
 const ERROR_CODES: Array[String] = [
