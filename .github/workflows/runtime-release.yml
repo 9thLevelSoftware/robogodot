@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# Supersede in-flight runs for the same ref; never cancel main or a tag, whose runs are release evidence.
+concurrency:
+  group: runtime-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   NODE_VERSION: '22'
   GODOT_VERSION: '4.6.2'
@@ -24,7 +29,7 @@ jobs:
     name: Lint, unit, and security checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -60,7 +65,7 @@ jobs:
       GODOT_PROJECT_PATH: ${{ github.workspace }}/tests/fixtures/godot_project
       GODOT_VERSION: ${{ matrix.godot }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}

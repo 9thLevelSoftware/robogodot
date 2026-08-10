@@ -1,5 +1,14 @@
 name: CI
 on: [push, pull_request]
+
+permissions:
+  contents: read
+
+# Supersede in-flight runs for the same ref; never cancel main, whose runs are release evidence.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   GODOT_VERSION: 4.6.2
   GODOT_LINUX_SHA256: 30e6b6d141f0cd5bebd629ad1d0ef1324e60091bb20662d026b402ba58c59937
@@ -7,6 +16,8 @@ env:
 jobs:
   verify:
     strategy:
+      # Both legs must report: a Windows-only or Linux-only regression is exactly what this matrix exists to catch.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
