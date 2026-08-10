@@ -105,7 +105,7 @@ describe("RuntimeBridgeClient", () => {
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2 });
     const client = new RuntimeBridgeClient();
     await client.connect(await fixtureV2(bridge.port));
-    await expect(client.request(SESSION, "runtime.health", {}, 1000)).resolves.toMatchObject({ manifestVersion: 2, protocolVersion: 2, addonFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true }, engine: expect.objectContaining({ major: expect.any(Number), minor: expect.any(Number), patch: expect.any(Number), status: expect.any(String) }), physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
+    await expect(client.request(SESSION, "runtime.health", {}, 1000)).resolves.toMatchObject({ manifestVersion: 2, protocolVersion: 2, addonFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true, snapshot: true }, engine: expect.objectContaining({ major: expect.any(Number), minor: expect.any(Number), patch: expect.any(Number), status: expect.any(String) }), physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
     await client.close(); await bridge.close();
   });
 

@@ -229,7 +229,7 @@ export function createRuntimeService(config: ReturnType<typeof resolveConfig>, e
   return {
     redactError: coordinator.redactError.bind(coordinator),
     launch: (mode, options) => mode === "normal" ? launchIntegrated("normal", options) : launchIntegrated("debug", options),
-    stop: coordinator.stop.bind(coordinator), output: coordinator.output.bind(coordinator), diagnostics: async (sessionId, since, limit) => coordinator.diagnostics(sessionId, since, limit), healthCheck: coordinator.healthCheck.bind(coordinator), sceneTree: coordinator.sceneTree.bind(coordinator), getNode: coordinator.getNode.bind(coordinator), input: coordinator.input.bind(coordinator), screenshot: coordinator.screenshot.bind(coordinator),
+    stop: coordinator.stop.bind(coordinator), output: coordinator.output.bind(coordinator), diagnostics: async (sessionId, since, limit) => coordinator.diagnostics(sessionId, since, limit), healthCheck: coordinator.healthCheck.bind(coordinator), sceneTree: coordinator.sceneTree.bind(coordinator), getNode: coordinator.getNode.bind(coordinator), snapshot: coordinator.snapshot.bind(coordinator), input: coordinator.input.bind(coordinator), screenshot: coordinator.screenshot.bind(coordinator),
     debugLaunch: options => launchIntegrated("debug", options), debugSetBreakpoints: coordinator.debugSetBreakpoints.bind(coordinator), debugContinue: coordinator.debugContinue.bind(coordinator), debugStep: coordinator.debugStep.bind(coordinator), debugStack: coordinator.debugStack.bind(coordinator), debugInspect: coordinator.debugInspect.bind(coordinator), close: coordinator.close.bind(coordinator),
   };
 }

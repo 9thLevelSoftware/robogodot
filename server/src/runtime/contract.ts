@@ -8,7 +8,7 @@ export const RUNTIME_PROTOCOL_VERSION = 2 as const;
 
 // Keep this order stable: it is part of the inspectable wire contract.
 export const RUNTIME_CAPABILITIES = [
-  "scene_tree", "get_node", "input", "screenshot",
+  "scene_tree", "get_node", "input", "screenshot", "snapshot",
 ] as const;
 
 export type RuntimeCapability = typeof RUNTIME_CAPABILITIES[number];
@@ -33,10 +33,11 @@ export const RUNTIME_FINGERPRINT_FILES = [
   "runtime_launcher.gd",
   "scene_bridge.gd",
   "screenshot_bridge.gd",
+  "snapshot_bridge.gd",
 ] as const;
 
 // Updated whenever the canonical runtime addon source changes.
-export const RUNTIME_ADDON_FINGERPRINT = "e8efd1971631b863d59bc90100fd0158016c56773be55efc9f8314f6198f2fe1" as const;
+export const RUNTIME_ADDON_FINGERPRINT = "d4c76980a457d4d8954b04895daf409e33ea0dc03e464d02f432d2441af50d44" as const;
 
 export const RESPONSE_PROOF_LABEL = "robogodot-response-v2" as const;
 export const REQUEST_PROOF_LABEL_V1 = "robogodot-request-v1" as const;

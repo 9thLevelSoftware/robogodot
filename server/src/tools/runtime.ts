@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { GodotMcpError } from "../errors.js";
 import { registerTool, type ToolDefinition } from "../registry.js";
-import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeStopResult } from "../runtime/session.js";
+import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeSnapshotNodeInput, RuntimeStopResult } from "../runtime/session.js";
 import type { DiagnosticPage } from "../runtime/diagnostics.js";
 import { validateHealthResponse, type RuntimeHealthResponse } from "../runtime/contract.js";
 
@@ -16,6 +16,7 @@ export interface RuntimeToolService {
   healthCheck(sessionId: string): Promise<RuntimeHealthResponse>;
   sceneTree?(sessionId: string, maxDepth: number): Promise<unknown>;
   getNode?(sessionId: string, path: string, properties: string[]): Promise<unknown>;
+  snapshot?(sessionId: string, nodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown>;
   input?(sessionId: string, input: RuntimeInput): Promise<unknown>;
   screenshot?(sessionId: string, name?: string): Promise<unknown>;
 }
@@ -38,12 +39,15 @@ const bridgeSessionId = utf8(128).min(1);
 const diagnosticEventSchema = z.object({ cursor: z.number().int().safe().min(0), at: z.number(), severity: z.enum(["error", "warning", "info"]), component: z.enum(["bridge", "session", "transport", "process"]), operation: utf8(128).min(1), code: utf8(128).min(1), transport: z.enum(["socket", "file"]).optional(), requestId: z.number().int().safe().min(0).optional(), retryable: z.boolean().optional() }).strict();
 const diagnosticsOutput = z.object({ events: z.array(diagnosticEventSchema).max(500), next: z.number().int().safe().min(0), lost: z.number().int().safe().min(0), truncated: z.boolean() }).strict();
 const nodePath = utf8(1024).min(1);
+const snapshotPath = nodePath.refine(value => value === "." || (!value.startsWith("/") && !value.includes("\\") && !value.includes(":") && value.split("/").every(part => part.length > 0 && part !== "." && part !== "..")), "Must be a relative descendant path.");
 const propertyName = utf8(256).min(1);
+const snapshotField = utf8(256).min(1);
 const actionName = utf8(256).min(1);
 const bridgeBase = { sessionId: bridgeSessionId };
 const diagnosticsInput = z.object({ sessionId: bridgeSessionId, since: z.number().int().safe().min(0).default(0), limit: z.number().int().min(1).max(500).default(100) }).strict();
 const sceneTreeInput = z.object({ ...bridgeBase, maxDepth: z.number().int().min(1).max(32).default(8) }).strict();
 const nodeInput = z.object({ ...bridgeBase, path: nodePath, properties: z.array(propertyName).max(64).default([]) }).strict();
+const snapshotInput = z.object({ ...bridgeBase, nodes: z.array(z.object({ path: snapshotPath, fields: z.array(snapshotField).max(16) }).strict()).max(16) }).strict();
 const inputSchema = z.object({ ...bridgeBase, kind: z.enum(["action", "key", "mouse_button"]), action: actionName.optional(), mode: z.enum(["press", "release", "press_release"]).optional(), keycode: z.number().int().min(0).max(0x7fffffff).optional(), button: z.number().int().min(1).max(5).optional(), pressed: z.boolean().optional(), holdMs: z.number().int().min(0).max(2000).default(0) }).strict().superRefine((value, context) => {
   const present = (key: string) => Object.prototype.hasOwnProperty.call(value, key);
   const exact = value.kind === "action" ? present("action") && present("mode") && !present("keycode") && !present("button") && !present("pressed") : value.kind === "key" ? present("keycode") && present("pressed") && !present("action") && !present("mode") && !present("button") : present("button") && present("pressed") && !present("action") && !present("mode") && !present("keycode");
@@ -54,9 +58,13 @@ const nodeRecord = z.object({ path: nodePath, name: utf8(256), type: utf8(256), 
 const truncationSchema = z.object({ nodes: z.boolean(), depth: z.boolean(), bytes: z.boolean(), children: z.boolean() }).strict();
 const treeOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(nodeRecord).max(1000), truncated: truncationSchema }).strict();
 const nodeOutput = z.object({ sessionId: bridgeSessionId, path: nodePath, type: utf8(256), properties: z.record(z.string(), z.json()), omittedProperties: z.array(propertyName).max(64) }).strict();
+const snapshotVector3 = z.object({ type: z.literal("Vector3"), x: z.number().finite(), y: z.number().finite(), z: z.number().finite() }).strict();
+const snapshotTransform3d = z.object({ type: z.literal("Transform3D"), basis: z.object({ x: snapshotVector3, y: snapshotVector3, z: snapshotVector3 }).strict(), origin: snapshotVector3 }).strict();
+const snapshotValue = z.union([z.number().finite(), z.boolean(), z.null(), snapshotVector3, snapshotTransform3d]);
+const snapshotOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(z.object({ path: snapshotPath, class: utf8(256).min(1), values: z.record(z.string(), snapshotValue) }).strict()).max(16), physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 const inputOutput = z.object({ sessionId: bridgeSessionId, accepted: z.literal(true) }).strict();
 const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png") }).strict();
-const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), screenshot: z.literal(true) }).strict();
+const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), screenshot: z.literal(true), snapshot: z.literal(true) }).strict();
 const healthOutput = z.object({ sessionId: bridgeSessionId, ready: z.literal(true), manifestVersion: z.literal(2), protocolVersion: z.literal(2), addonFingerprint: z.string().regex(/^[a-f0-9]{64}$/), engine: z.object({ major: z.number().int().nonnegative(), minor: z.number().int().nonnegative(), patch: z.number().int().nonnegative(), status: utf8(128).min(1) }).strict(), capabilities: healthCapabilities, physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 
 const unavailable = (): never => { throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Configure Godot and the runtime session coordinator before using process tools."); };
@@ -81,6 +89,8 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; maxDepth: number }) => normalizeTree(await bridgeOperation(service, service.sceneTree)(input.sessionId, input.maxDepth)) });
   registerRuntimeTool({ name: "godot_runtime_get_node", description: "Read allowlisted properties from one live runtime node.", inputSchema: nodeInput, outputSchema: nodeOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; path: string; properties: string[] }) => normalizeNode(await bridgeOperation(service, service.getNode)(input.sessionId, input.path, input.properties)) });
+  registerRuntimeTool({ name: "godot_runtime_snapshot", description: "Read bounded typed built-in runtime observations without executing project code.", inputSchema: snapshotInput, outputSchema: snapshotOutput,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; nodes: RuntimeSnapshotNodeInput[] }) => normalizeSnapshot(await bridgeOperation(service, service.snapshot)(input.sessionId, input.nodes)) });
   registerRuntimeTool({ name: "godot_runtime_input", description: "Inject one bounded named action, key, or mouse-button operation.", inputSchema, outputSchema: inputOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (value: any) => { const input = value.kind === "action" ? { kind: value.kind, action: value.action, mode: value.mode, holdMs: value.holdMs } : value.kind === "key" ? { kind: value.kind, keycode: value.keycode, pressed: value.pressed, holdMs: value.holdMs } : { kind: value.kind, button: value.button, pressed: value.pressed, holdMs: value.holdMs }; return normalizeInput(await bridgeOperation(service, service.input)(value.sessionId, input)); } });
   registerRuntimeTool({ name: "godot_runtime_screenshot", description: "Capture and verify one contained runtime viewport PNG.", inputSchema: screenshotInput, outputSchema: screenshotOutput,
@@ -121,6 +131,7 @@ function normalizeDiagnostics(value: unknown) {
 }
 function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth"), bytes: own(truncation, "bytes"), children: own(truncation, "children") } }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
+function normalizeSnapshot(value: unknown) { const nodes = dataArray(own(value, "nodes"), 16); return parsed(snapshotOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), class: own(item, "class"), values: copyJsonObject(own(item, "values"), new Set(), 0) })), physicsFrame: own(value, "physicsFrame"), renderFrame: own(value, "renderFrame") }); }
 function normalizeInput(value: unknown) { return parsed(inputOutput, { sessionId: own(value, "sessionId"), accepted: own(value, "accepted") }); }
 function normalizeHealth(sessionId: string, value: unknown) {
   const health = validateHealthResponse(value);

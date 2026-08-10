@@ -8,7 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 process.env.GODOT_MCP_TOKEN ??= "0123456789abcdef0123456789abcdef";
 
 describe("createServer", () => {
-  it("exposes exactly the 59 reviewed public tools and no aliases", async () => {
+  it("exposes exactly the 60 reviewed public tools and no aliases", async () => {
     const server = createServer({});
     const client = new Client({ name: "inventory", version: "1" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -26,7 +26,7 @@ describe("createServer", () => {
         "godot_lsp_diagnostics", "godot_lsp_completion", "godot_lsp_hover", "godot_lsp_signature_help",
         "godot_lsp_document_symbols", "godot_lsp_workspace_symbols", "godot_lsp_native_symbol",
         "godot_run_project", "godot_stop_project", "godot_run_output", "godot_runtime_status",
-        "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot", "godot_runtime_events",
+        "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_snapshot", "godot_runtime_input", "godot_runtime_screenshot", "godot_runtime_events",
         "godot_debug_launch", "godot_debug_set_breakpoints", "godot_debug_continue", "godot_debug_step", "godot_debug_stack", "godot_debug_inspect",
         "godot_fs_read", "godot_fs_write", "godot_fs_list",
         "godot_headless_run", "godot_export_project",

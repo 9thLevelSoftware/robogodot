@@ -105,6 +105,22 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
         { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
       ]));
       expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });
+      const snapshot = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [
+        { path: "CharacterBody3D", fields: ["position", "velocity", "is_on_floor"] },
+        { path: "StaticBody3D", fields: ["collision_layer", "collision_mask"] },
+        { path: "StaticBody3D/CollisionShape3D", fields: ["disabled"] },
+      ] });
+      expect(snapshot).toMatchObject({ sessionId, physicsFrame: expect.any(Number), renderFrame: expect.any(Number), nodes: expect.arrayContaining([
+        { path: "CharacterBody3D", class: "CharacterBody3D", values: { position: { type: "Vector3", x: 0, y: 1, z: 0 }, velocity: { type: "Vector3", x: 0, y: 0, z: 0 }, is_on_floor: expect.any(Boolean) } },
+        { path: "StaticBody3D", class: "StaticBody3D", values: { collision_layer: 1, collision_mask: 1 } },
+        { path: "StaticBody3D/CollisionShape3D", class: "CollisionShape3D", values: { disabled: false } },
+      ]) });
+      const custom = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: ".", fields: ["jump_count", "position"] }] });
+      expect(custom.nodes[0].values).toEqual({ position: { type: "Vector3", x: 0, y: 0, z: 0 } });
+      const missing = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "MissingNode", fields: ["position"] }] } });
+      expect(missing.isError).toBe(true);
+      const escaped = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "../escape", fields: ["position"] }] } });
+      expect(escaped.isError).toBe(true);
       await call(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdMs: 100 });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
       const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png" }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);

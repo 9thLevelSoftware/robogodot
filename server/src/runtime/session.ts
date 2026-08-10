@@ -13,6 +13,7 @@ export type RuntimeSessionState = "idle" | "starting" | "running" | "debug_ready
 export interface RuntimeLifecycle { close(): void | Promise<void> }
 export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number): Promise<T> }
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
+export interface RuntimeSnapshotNodeInput { readonly path: string; readonly fields: readonly string[] }
 export interface RuntimeOutput extends OutputPage { sessionId: string; running: boolean; exit?: ManagedProcess["exit"] }
 export interface RuntimeStopResult extends Omit<StopResult, "childId"> { sessionId: string }
 type Runner = Pick<ProcessRunner, "start" | "stop">;
@@ -177,6 +178,31 @@ export class RuntimeSessionCoordinator {
     const output: Record<string, unknown> = Object.create(null); const omitted: string[] = [];
     for (const property of properties) { let descriptor: PropertyDescriptor | undefined; try { descriptor = Object.getOwnPropertyDescriptor(rawProperties, property); } catch { throw invalidBridge(); } if (!descriptor || !("value" in descriptor)) { omitted.push(property); continue; } try { output[property] = cloneJson(descriptor.value); } catch { omitted.push(property); } }
     return Object.freeze({ sessionId, path: resultPath, type, properties: Object.freeze(output), omittedProperties: Object.freeze(omitted) });
+  }
+
+  async snapshot(sessionId: string, nodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown> {
+    validateSnapshotRequest(nodes);
+    const raw = await this.bridgeRequest(sessionId, "runtime.snapshot", { nodes });
+    const rawNodes = ownArray(raw, "nodes");
+    if (rawNodes.length > 16) throw invalidBridge();
+    const requested = new Map(nodes.map(node => [node.path, new Set(node.fields)]));
+    const normalized = rawNodes.map(item => {
+      const path = ownString(item, "path", 1024);
+      const fields = requested.get(path);
+      if (!fields) throw invalidBridge();
+      const className = ownString(item, "class", 256);
+      const rawValues = ownRecord(item, "values");
+      const values: Record<string, unknown> = Object.create(null);
+      for (const field of fields) {
+        if (!snapshotFieldAllowed(className, field)) continue;
+        const value = optionalOwn(rawValues, field);
+        if (value !== undefined) values[field] = normalizeSnapshotValue(value);
+      }
+      return Object.freeze({ path, class: className, values: Object.freeze(values) });
+    });
+    const physicsFrame = ownInteger(raw, "physicsFrame", 0, Number.MAX_SAFE_INTEGER);
+    const renderFrame = ownInteger(raw, "renderFrame", 0, Number.MAX_SAFE_INTEGER);
+    return Object.freeze({ sessionId, nodes: Object.freeze(normalized), physicsFrame, renderFrame });
   }
 
   async input(sessionId: string, input: unknown): Promise<unknown> {
@@ -656,9 +682,49 @@ function ownBoolean(value: unknown, key: string): boolean { const result = ownVa
 function ownInteger(value: unknown, key: string, minimum: number, maximum: number): number { const result = ownValue(value, key); if (!Number.isSafeInteger(result) || (result as number) < minimum || (result as number) > maximum) throw invalidBridge(); return result as number; }
 function ownArray(value: unknown, key: string): unknown[] { const result = ownValue(value, key); let descriptors: Record<string, PropertyDescriptor>; try { if (!Array.isArray(result)) throw invalidBridge(); descriptors = Object.getOwnPropertyDescriptors(result) as Record<string, PropertyDescriptor>; } catch { throw invalidBridge(); } const length = descriptors.length; if (!length || !("value" in length) || !Number.isInteger(length.value) || length.value < 0 || length.value > 1000) throw invalidBridge(); const output: unknown[] = []; for (let index = 0; index < length.value; index++) { const descriptor = descriptors[String(index)]; if (!descriptor || !("value" in descriptor)) throw invalidBridge(); output.push(descriptor.value); } return output; }
 function ownRecord(value: unknown, key: string): object { const result = ownValue(value, key); if (!result || typeof result !== "object" || Array.isArray(result)) throw invalidBridge(); return result; }
+function validateSnapshotRequest(nodes: readonly RuntimeSnapshotNodeInput[]): void {
+  if (!Array.isArray(nodes) || nodes.length > 16) throw invalidSnapshotArgs();
+  for (const node of nodes) {
+    if (!node || typeof node !== "object" || Array.isArray(node) || typeof node.path !== "string" || !isRelativeSnapshotPath(node.path) || !Array.isArray(node.fields) || node.fields.length > 16) throw invalidSnapshotArgs();
+    for (const field of node.fields) if (typeof field !== "string" || field.length === 0 || Buffer.byteLength(field, "utf8") > 256) throw invalidSnapshotArgs();
+  }
+}
+function isRelativeSnapshotPath(path: string): boolean {
+  if (path.length === 0 || Buffer.byteLength(path, "utf8") > 1024 || path.startsWith("/") || path.includes("\\") || path.includes(":")) return false;
+  if (path === ".") return true;
+  return path.split("/").every(part => part.length > 0 && part !== "." && part !== "..");
+}
+function normalizeSnapshotValue(value: unknown): unknown {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") { if (!Number.isFinite(value)) throw invalidBridge(); return value; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidBridge();
+  const type = optionalOwn(value, "type");
+  if (type === "Vector3") return Object.freeze({ type: "Vector3", x: snapshotNumber(value, "x"), y: snapshotNumber(value, "y"), z: snapshotNumber(value, "z") });
+  if (type === "Transform3D") {
+    const basis = ownRecord(value, "basis");
+    return Object.freeze({ type: "Transform3D", basis: Object.freeze({ x: snapshotVector3(optionalOwn(basis, "x")), y: snapshotVector3(optionalOwn(basis, "y")), z: snapshotVector3(optionalOwn(basis, "z")) }), origin: snapshotVector3(optionalOwn(value, "origin")) });
+  }
+  throw invalidBridge();
+}
+function snapshotVector3(value: unknown): Readonly<{ type: "Vector3"; x: number; y: number; z: number }> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || optionalOwn(value, "type") !== "Vector3") throw invalidBridge();
+  return Object.freeze({ type: "Vector3", x: snapshotNumber(value, "x"), y: snapshotNumber(value, "y"), z: snapshotNumber(value, "z") });
+}
+function snapshotNumber(value: unknown, key: string): number { const number = optionalOwn(value, key); if (typeof number !== "number" || !Number.isFinite(number)) throw invalidBridge(); return number; }
+function snapshotFieldAllowed(className: string, field: string): boolean {
+  if (NODE3D_SNAPSHOT_FIELDS.has(field) && (className === "Node3D" || className.endsWith("3D"))) return true;
+  if (CHARACTER_BODY_3D_SNAPSHOT_FIELDS.has(field) && className === "CharacterBody3D") return true;
+  if (COLLISION_OBJECT_3D_SNAPSHOT_FIELDS.has(field) && COLLISION_OBJECT_3D_CLASSES.has(className)) return true;
+  return field === "disabled" && className === "CollisionShape3D";
+}
+const NODE3D_SNAPSHOT_FIELDS = new Set(["position", "rotation", "scale", "global_position", "global_rotation"]);
+const CHARACTER_BODY_3D_SNAPSHOT_FIELDS = new Set(["velocity", "up_direction", "motion_mode", "is_on_floor"]);
+const COLLISION_OBJECT_3D_SNAPSHOT_FIELDS = new Set(["collision_layer", "collision_mask"]);
+const COLLISION_OBJECT_3D_CLASSES = new Set(["CollisionObject3D", "CharacterBody3D", "StaticBody3D", "RigidBody3D", "Area3D", "AnimatableBody3D", "PhysicalBone3D", "VehicleBody3D"]);
 function cloneJson(value: unknown, seen = new Set<object>(), depth = 0): unknown { if (depth > 16) throw invalidBridge(); if (value === null || typeof value === "boolean" || typeof value === "string") return value; if (typeof value === "number" && Number.isFinite(value)) return value; if (!value || typeof value !== "object" || seen.has(value)) throw invalidBridge(); seen.add(value); try { let array: boolean; try { array = Array.isArray(value); } catch { throw invalidBridge(); } if (array) return Object.freeze(ownArray({ value }, "value").map(item => cloneJson(item, seen, depth + 1))); let descriptors: PropertyDescriptorMap; try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { throw invalidBridge(); } const output: Record<string, unknown> = Object.create(null); for (const [key, descriptor] of Object.entries(descriptors)) if (descriptor.enumerable) { if (!("value" in descriptor)) throw invalidBridge(); output[key] = cloneJson(descriptor.value, seen, depth + 1); } return Object.freeze(output); } finally { seen.delete(value); } }
 function invalidBridge(code: "response_schema_invalid" | "artifact_integrity_failed" = "response_schema_invalid") { return new GodotMcpError("godot_error", "Runtime bridge returned an invalid response.", "Launch a new runtime session with compatible bridge resources.", Object.freeze({ bridgeCode: code })); }
 function remoteBridgeError() { return Object.assign(new Error("Runtime bridge remote rejection."), { bridgeCode: "remote_rejection", retryable: false }); }
+function invalidSnapshotArgs() { return new GodotMcpError("invalid_args", "Runtime snapshot request is invalid.", "Pass at most 16 relative node paths with at most 16 field names per node."); }
 function screenshotError() { return new GodotMcpError("godot_error", "Runtime screenshot verification failed.", "Capture again in a healthy session and ensure the session artifact directory is unchanged."); }
 function deadlineError() { return new GodotMcpError("timeout", "Debug launch deadline expired before launch completed.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup."); }
 function boundedTimeout(value: number | undefined, fallback: number): number { if (value === undefined || Number.isNaN(value)) return fallback; return Math.max(1, Math.min(60_000, value)); }

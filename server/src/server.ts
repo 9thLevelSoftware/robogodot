@@ -29,7 +29,7 @@ import { registerResourceSurfaces } from "./resources/surfaces.js";
 import { registerWorkflowPrompts } from "./prompts/workflows.js";
 import { RECONNECT_ACCEPTANCE_MS } from "./bridge/ws-client.js";
 
-export const PUBLIC_TOOL_COUNT = 59;
+export const PUBLIC_TOOL_COUNT = 60;
 export const SUPPORTED_GODOT_MINOR = "4.6";
 export const NODE_ENGINE = ">=22";
 
