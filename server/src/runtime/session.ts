@@ -14,6 +14,7 @@ export interface RuntimeLifecycle { close(): void | Promise<void> }
 export interface RuntimeBridgeAttachment extends RuntimeLifecycle { request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number): Promise<T> }
 export interface RuntimeSessionSnapshot { readonly id: string; readonly mode: RuntimeMode; readonly state: Exclude<RuntimeSessionState, "idle" | "failed">; readonly pid?: number; readonly startedAt?: number; readonly bridgeTransport?: "socket" | "file"; readonly capabilities?: Readonly<Record<string, boolean>> }
 export interface RuntimeSnapshotNodeInput { readonly path: string; readonly fields: readonly string[] }
+export interface RuntimeViewport { readonly path: string; readonly width: number; readonly height: number; readonly renderTargetEnabled: boolean; readonly activeCamera?: string }
 export interface RuntimePhysicsVector3 { readonly type: "Vector3"; readonly x: number; readonly y: number; readonly z: number }
 export interface RuntimePhysicsTransform3D { readonly type: "Transform3D"; readonly basis: { readonly x: RuntimePhysicsVector3; readonly y: RuntimePhysicsVector3; readonly z: RuntimePhysicsVector3 }; readonly origin: RuntimePhysicsVector3 }
 export type RuntimePhysicsProbe =
@@ -181,6 +182,24 @@ export class RuntimeSessionCoordinator {
     return Object.freeze({ sessionId, nodes: Object.freeze(normalized), truncated });
   }
 
+  async viewports(sessionId: string): Promise<unknown> {
+    const raw = await this.bridgeRequest(sessionId, "runtime.viewports", {});
+    const rawViewports = ownArray(raw, "viewports");
+    if (rawViewports.length > 32) throw invalidBridge();
+    const normalized = rawViewports.map(item => {
+      const activeCamera = optionalOwn(item, "activeCamera");
+      if (activeCamera !== undefined && (typeof activeCamera !== "string" || !isRelativeSnapshotPath(activeCamera))) throw invalidBridge();
+      return Object.freeze({
+        path: validateRuntimeViewportPath(ownString(item, "path", 1024)),
+        width: ownInteger(item, "width", 0, 0x7fffffff),
+        height: ownInteger(item, "height", 0, 0x7fffffff),
+        renderTargetEnabled: ownBoolean(item, "renderTargetEnabled"),
+        ...(activeCamera === undefined ? {} : { activeCamera }),
+      });
+    });
+    return Object.freeze({ sessionId, viewports: Object.freeze(normalized) });
+  }
+
   async getNode(sessionId: string, path: string, properties: string[]): Promise<unknown> {
     const raw = await this.bridgeRequest(sessionId, "runtime.get_node", { path, properties }); const resultPath = ownString(raw, "path", 1024); const type = ownString(raw, "type", 256); const rawProperties = ownRecord(raw, "properties");
     const output: Record<string, unknown> = Object.create(null); const omitted: string[] = [];
@@ -256,11 +275,22 @@ export class RuntimeSessionCoordinator {
     return Object.freeze({ sessionId, receipt, before, after, waitedPhysicsFrames: waited.waitedFrames });
   }
 
-  async screenshot(sessionId: string, name?: string): Promise<unknown> {
+  async screenshot(sessionId: string, name?: string, viewportPath?: string, afterRenderFrames = 1): Promise<unknown> {
     const owned = this.getBridge(sessionId); if (!owned.bridgeRoot) throw new GodotMcpError("not_connected", "The runtime screenshot root is unavailable.", "Launch a new runtime session with a fully attached bridge.");
-    const raw = await this.bridgeRequest(sessionId, "runtime.screenshot", name === undefined ? {} : { name });
+    if (viewportPath !== undefined && !isRelativeSnapshotPath(viewportPath)) throw screenshotArgsError();
+    if (!Number.isSafeInteger(afterRenderFrames) || afterRenderFrames < 0 || afterRenderFrames > 3) throw screenshotArgsError();
+    const params = {
+      ...(name === undefined ? {} : { name }),
+      ...(viewportPath === undefined ? {} : { viewportPath }),
+      afterRenderFrames,
+    };
+    const raw = await this.bridgeRequest(sessionId, "runtime.screenshot", params);
     const path = ownString(raw, "path", 4096); if (ownString(raw, "format", 16) !== "png") throw screenshotError();
     const claimedWidth = ownInteger(raw, "width", 1, 0x7fffffff); const claimedHeight = ownInteger(raw, "height", 1, 0x7fffffff); const claimedBytes = ownInteger(raw, "bytes", 1, 16 * 1024 * 1024);
+    const viewport = validateRuntimeViewportPath(ownString(raw, "viewportPath", 1024));
+    if (viewportPath !== undefined && viewport !== viewportPath) throw invalidBridge();
+    const activeCamera = optionalOwn(raw, "activeCamera");
+    if (activeCamera !== undefined && (typeof activeCamera !== "string" || !isRelativeSnapshotPath(activeCamera))) throw invalidBridge();
     try {
     const rootInput = resolve(owned.bridgeRoot); const rootStat = await this.screenshotLstat(rootInput); if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw screenshotError();
     const rawCandidate = isAbsolute(path) ? resolve(path) : resolve(rootInput, path); const rawStat = await this.screenshotLstat(rawCandidate);
@@ -272,7 +302,7 @@ export class RuntimeSessionCoordinator {
     try { const opened = await handle.stat(); if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1 || opened.size !== before.size) throw screenshotError(); bytes = Buffer.alloc(opened.size); const read = await handle.read(bytes, 0, bytes.length, 0); const after = await handle.stat(); if (read.bytesRead !== bytes.length || after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw screenshotError(); } finally { await handle.close(); }
     if (!bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || bytes.toString("ascii", 12, 16) !== "IHDR") throw screenshotError();
     const width = bytes.readUInt32BE(16); const height = bytes.readUInt32BE(20); if (width !== claimedWidth || height !== claimedHeight || width === 0 || height === 0) throw screenshotError();
-    return Object.freeze({ sessionId, path: contained.split(sep).join("/"), absolutePath, width, height, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), format: "png" as const });
+    return Object.freeze({ sessionId, path: contained.split(sep).join("/"), absolutePath, width, height, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), format: "png" as const, viewportPath: viewport, ...(activeCamera === undefined ? {} : { activeCamera }) });
     } catch (error) { if (error instanceof GodotMcpError) throw error; throw screenshotError(); }
   }
 
@@ -841,6 +871,7 @@ function snapshotVector3(value: unknown): Readonly<{ type: "Vector3"; x: number;
   return Object.freeze({ type: "Vector3", x: snapshotNumber(value, "x"), y: snapshotNumber(value, "y"), z: snapshotNumber(value, "z") });
 }
 function snapshotNumber(value: unknown, key: string): number { const number = optionalOwn(value, key); if (typeof number !== "number" || !Number.isFinite(number)) throw invalidBridge(); return number; }
+function validateRuntimeViewportPath(path: string): string { if (!isRelativeSnapshotPath(path)) throw invalidBridge(); return path; }
 function snapshotFieldAllowed(className: string, field: string): boolean {
   if (NODE3D_SNAPSHOT_FIELDS.has(field) && (className === "Node3D" || className.endsWith("3D"))) return true;
   if (CHARACTER_BODY_3D_SNAPSHOT_FIELDS.has(field) && className === "CharacterBody3D") return true;
@@ -856,6 +887,7 @@ function invalidBridge(code: "response_schema_invalid" | "artifact_integrity_fai
 function remoteBridgeError() { return Object.assign(new Error("Runtime bridge remote rejection."), { bridgeCode: "remote_rejection", retryable: false }); }
 function invalidSnapshotArgs() { return new GodotMcpError("invalid_args", "Runtime snapshot request is invalid.", "Pass at most 16 relative node paths with at most 16 field names per node."); }
 function validateWaitPhysicsFrames(frames: number): void { if (!Number.isSafeInteger(frames) || frames < 1 || frames > 240) throw new GodotMcpError("invalid_args", "Runtime physics wait is invalid.", "Pass a whole number of physics frames from 1 to 240."); }
+function screenshotArgsError() { return new GodotMcpError("invalid_args", "Runtime screenshot request is invalid.", "Pass a contained viewportPath and afterRenderFrames from 0 to 3."); }
 function screenshotError() { return new GodotMcpError("godot_error", "Runtime screenshot verification failed.", "Capture again in a healthy session and ensure the session artifact directory is unchanged."); }
 function deadlineError() { return new GodotMcpError("timeout", "Debug launch deadline expired before launch completed.", "Increase timeoutMs or verify Godot runtime, bridge, and DAP startup."); }
 function boundedTimeout(value: number | undefined, fallback: number): number { if (value === undefined || Number.isNaN(value)) return fallback; return Math.max(1, Math.min(60_000, value)); }

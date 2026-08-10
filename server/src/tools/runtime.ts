@@ -15,13 +15,14 @@ export interface RuntimeToolService {
   diagnostics(sessionId: string, since: number, limit: number): Promise<DiagnosticPage> | DiagnosticPage;
   healthCheck(sessionId: string): Promise<RuntimeHealthResponse>;
   sceneTree?(sessionId: string, maxDepth: number): Promise<unknown>;
+  viewports?(sessionId: string): Promise<unknown>;
   getNode?(sessionId: string, path: string, properties: string[]): Promise<unknown>;
   snapshot?(sessionId: string, nodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown>;
   physicsProbe?(sessionId: string, probe: RuntimePhysicsProbe): Promise<unknown>;
   input?(sessionId: string, input: RuntimeInput): Promise<unknown>;
   inputObserve?(sessionId: string, input: RuntimeInput, waitPhysicsFrames: number, snapshotNodes: readonly RuntimeSnapshotNodeInput[]): Promise<unknown>;
   waitPhysics?(sessionId: string, frames: number): Promise<unknown>;
-  screenshot?(sessionId: string, name?: string): Promise<unknown>;
+  screenshot?(sessionId: string, name?: string, viewportPath?: string, afterRenderFrames?: number): Promise<unknown>;
 }
 export type RuntimeInput = { kind: "action"; action: string; mode: "press" | "release" | "press_release"; holdMs?: number; holdPhysicsFrames?: number } | { kind: "key"; keycode: number; pressed: boolean; holdMs?: number; holdPhysicsFrames?: number } | { kind: "mouse_button"; button: number; pressed: boolean; holdMs?: number; holdPhysicsFrames?: number };
 
@@ -62,7 +63,7 @@ const inputPayloadSchema = z.object(inputFields).strict().superRefine(validateIn
 const inputSchema = z.object({ ...bridgeBase, ...inputFields }).strict().superRefine(validateInputShape);
 const inputObserveInput = z.object({ ...bridgeBase, input: inputPayloadSchema, waitPhysicsFrames: z.number().int().min(1).max(240).default(1), snapshotNodes: z.array(z.object({ path: snapshotPath, fields: z.array(snapshotField).max(16) }).strict()).max(16) }).strict();
 const waitPhysicsInput = z.object({ ...bridgeBase, frames: z.number().int().min(1).max(240) }).strict();
-const screenshotInput = z.object({ ...bridgeBase, name: utf8(256).regex(/^(?!.*\.\.)(?!.*[\\/])[^\\/]+\.png$/).optional() }).strict();
+const screenshotInput = z.object({ ...bridgeBase, name: utf8(256).regex(/^(?!.*\.\.)(?!.*[\\/])[^\\/]+\.png$/).optional(), viewportPath: snapshotPath.optional(), afterRenderFrames: z.number().int().min(0).max(3).default(1) }).strict();
 const physicsVector3 = z.object({ type: z.literal("Vector3"), x: z.number().finite(), y: z.number().finite(), z: z.number().finite() }).strict();
 const physicsTransform3d = z.object({ type: z.literal("Transform3D"), basis: z.object({ x: physicsVector3, y: physicsVector3, z: physicsVector3 }).strict(), origin: physicsVector3 }).strict();
 const physicsCollisionMask = z.number().int().min(0).max(0xffffffff).default(0xffffffff);
@@ -79,11 +80,13 @@ const inputReceiptOutput = z.object({ sessionId: bridgeSessionId, accepted: z.li
 const inputOutput = inputReceiptOutput;
 const waitPhysicsOutput = z.object({ sessionId: bridgeSessionId, waitedFrames: z.number().int().safe().min(1).max(240), physicsFrame: z.number().int().safe().min(0), renderFrame: z.number().int().safe().min(0) }).strict();
 const inputObserveOutput = z.object({ sessionId: bridgeSessionId, receipt: inputReceiptOutput, before: snapshotOutput, after: snapshotOutput, waitedPhysicsFrames: z.number().int().safe().min(1).max(240) }).strict();
-const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png") }).strict();
+const viewportOutput = z.object({ path: snapshotPath, width: z.number().int().nonnegative(), height: z.number().int().nonnegative(), renderTargetEnabled: z.boolean(), activeCamera: snapshotPath.optional() }).strict();
+const viewportsOutput = z.object({ sessionId: bridgeSessionId, viewports: z.array(viewportOutput).max(32) }).strict();
+const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png"), viewportPath: snapshotPath, activeCamera: snapshotPath.optional() }).strict();
 const physicsCollider = z.object({ collider_path: snapshotPath.optional(), collider_class: utf8(256).min(1), collider_instance_id: z.number().int().safe().positive() }).strict();
 const physicsShape = z.object({ shape_type: utf8(256).min(1), disabled: z.boolean(), transform: physicsTransform3d.optional() }).strict();
 const physicsProbeOutput = z.object({ sessionId: bridgeSessionId, hit: z.boolean().optional(), point: physicsVector3.optional(), normal: physicsVector3.optional(), collider_path: snapshotPath.optional(), collider_class: utf8(256).min(1).optional(), collider_instance_id: z.number().int().safe().positive().optional(), shape_index: z.number().int().safe().min(0).optional(), results: z.array(physicsCollider).max(32).optional(), collision_layer: z.number().int().safe().min(0).max(0xffffffff).optional(), collision_mask: z.number().int().safe().min(0).max(0xffffffff).optional(), shapes: z.array(physicsShape).max(32).optional() }).strict();
-const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), input_observe: z.literal(true), wait_physics: z.literal(true), screenshot: z.literal(true), snapshot: z.literal(true), physics_probe: z.literal(true) }).strict();
+const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), input_observe: z.literal(true), wait_physics: z.literal(true), screenshot: z.literal(true), snapshot: z.literal(true), physics_probe: z.literal(true), viewports: z.literal(true) }).strict();
 const healthOutput = z.object({ sessionId: bridgeSessionId, ready: z.literal(true), manifestVersion: z.literal(2), protocolVersion: z.literal(2), addonFingerprint: z.string().regex(/^[a-f0-9]{64}$/), engine: z.object({ major: z.number().int().nonnegative(), minor: z.number().int().nonnegative(), patch: z.number().int().nonnegative(), status: utf8(128).min(1) }).strict(), capabilities: healthCapabilities, physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 
 const unavailable = (): never => { throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Configure Godot and the runtime session coordinator before using process tools."); };
@@ -104,6 +107,8 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; since: number; limit: number }) => normalizePage(await service.output(input.sessionId, input.since, input.limit)) });
   registerRuntimeTool({ name: "godot_runtime_status", description: "Verify the authenticated runtime contract, engine, capabilities, and shallow scene-tree probe.", inputSchema: stopInput, outputSchema: healthOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string }) => normalizeHealth(input.sessionId, await service.healthCheck(input.sessionId)) });
+  registerRuntimeTool({ name: "godot_runtime_viewports", description: "Enumerate the launched scene root viewport and contained SubViewport render targets.", inputSchema: stopInput, outputSchema: viewportsOutput,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string }) => normalizeViewports(await bridgeOperation(service, service.viewports)(input.sessionId)) });
   registerRuntimeTool({ name: "godot_runtime_scene_tree", description: "Read a bounded live runtime scene hierarchy.", inputSchema: sceneTreeInput, outputSchema: treeOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; maxDepth: number }) => normalizeTree(await bridgeOperation(service, service.sceneTree)(input.sessionId, input.maxDepth)) });
   registerRuntimeTool({ name: "godot_runtime_get_node", description: "Read allowlisted properties from one live runtime node.", inputSchema: nodeInput, outputSchema: nodeOutput,
@@ -119,7 +124,7 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
   registerRuntimeTool({ name: "godot_runtime_wait_physics", description: "Wait for a bounded number of Godot physics frames and return exact frame counters.", inputSchema: waitPhysicsInput, outputSchema: waitPhysicsOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (value: { sessionId: string; frames: number }) => normalizeWaitPhysics(await bridgeOperation(service, service.waitPhysics)(value.sessionId, value.frames)) });
   registerRuntimeTool({ name: "godot_runtime_screenshot", description: "Capture and verify one contained runtime viewport PNG.", inputSchema: screenshotInput, outputSchema: screenshotOutput,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; name?: string }) => normalizeScreenshot(await bridgeOperation(service, service.screenshot)(input.sessionId, input.name)) });
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; name?: string; viewportPath?: string; afterRenderFrames: number }) => normalizeScreenshot(await bridgeOperation(service, service.screenshot)(input.sessionId, input.name, input.viewportPath, input.afterRenderFrames)) });
   registerRuntimeTool({ name: "godot_runtime_events", description: "Read a bounded cursor page of safe runtime diagnostic events.", inputSchema: diagnosticsInput, outputSchema: diagnosticsOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; since: number; limit: number }) => normalizeDiagnostics(await service.diagnostics(input.sessionId, input.since, input.limit)) });
 }
@@ -155,6 +160,7 @@ function normalizeDiagnostics(value: unknown) {
   return parsed(diagnosticsOutput, { events, next: own(value, "next"), lost: own(value, "lost"), truncated: own(value, "truncated") });
 }
 function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth"), bytes: own(truncation, "bytes"), children: own(truncation, "children") } }); }
+function normalizeViewports(value: unknown) { const viewports = dataArray(own(value, "viewports"), 32); return parsed(viewportsOutput, { sessionId: own(value, "sessionId"), viewports: viewports.map(item => { const activeCamera = optionalOwn(item, "activeCamera"); return { path: own(item, "path"), width: own(item, "width"), height: own(item, "height"), renderTargetEnabled: own(item, "renderTargetEnabled"), ...(activeCamera === undefined ? {} : { activeCamera }) }; }) }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
 function normalizeSnapshot(value: unknown) { const nodes = dataArray(own(value, "nodes"), 16); return parsed(snapshotOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), class: own(item, "class"), values: copyJsonObject(own(item, "values"), new Set(), 0) })), physicsFrame: own(value, "physicsFrame"), renderFrame: own(value, "renderFrame") }); }
 function normalizePhysicsProbe(value: unknown): Record<string, unknown> {
@@ -198,7 +204,7 @@ function normalizeHealth(sessionId: string, value: unknown) {
   const health = validateHealthResponse(value);
   return parsed(healthOutput, { sessionId, ready: true, ...health });
 }
-function normalizeScreenshot(value: unknown) { return parsed(screenshotOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), absolutePath: own(value, "absolutePath"), width: own(value, "width"), height: own(value, "height"), bytes: own(value, "bytes"), sha256: own(value, "sha256"), format: own(value, "format") }); }
+function normalizeScreenshot(value: unknown) { const activeCamera = optionalOwn(value, "activeCamera"); return parsed(screenshotOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), absolutePath: own(value, "absolutePath"), width: own(value, "width"), height: own(value, "height"), bytes: own(value, "bytes"), sha256: own(value, "sha256"), format: own(value, "format"), viewportPath: own(value, "viewportPath"), ...(activeCamera === undefined ? {} : { activeCamera }) }); }
 function physicsPayload(value: any): RuntimePhysicsProbe { const { sessionId: _sessionId, ...probe } = value; return probe as RuntimePhysicsProbe; }
 function optionalOwn(value: unknown, key: string): unknown { let descriptor: PropertyDescriptor | undefined; try { descriptor = (typeof value === "object" && value !== null) ? Object.getOwnPropertyDescriptor(value, key) : undefined; } catch { throw malformed(); } if (!descriptor) return undefined; if (!("value" in descriptor)) throw malformed(); return descriptor.value; }
 function malformed() { return new GodotMcpError("godot_error", "Runtime service returned an invalid response.", "Check that the runtime coordinator and MCP server versions are compatible."); }

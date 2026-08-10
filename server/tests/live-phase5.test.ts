@@ -87,8 +87,8 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     return root;
   }
 
-  test("normal run proves output, tree, property, input, screenshot, and exact cleanup", async () => {
-    const h = await harness(); let sessionId: string | undefined, pid: number | undefined, artifactRoot: string | undefined, primary: unknown;
+  test("normal run proves output, tree, property, input, viewport inventory, screenshots, and exact cleanup", async () => {
+    const h = await harness(); let sessionId: string | undefined, pid: number | undefined, artifactRoot: string | undefined, subArtifactRoot: string | undefined, primary: unknown;
     try {
       const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
       expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2 });
@@ -103,6 +103,11 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
         { path: "CharacterBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
         { path: "StaticBody3D", name: "StaticBody3D", type: "StaticBody3D", depth: 1 },
         { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+      ]));
+      const viewportInventory = await call<any>(h.client, "godot_runtime_viewports", { sessionId });
+      expect(viewportInventory.viewports).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: ".", width: 320, height: 180, renderTargetEnabled: true }),
+        expect.objectContaining({ path: "SubViewport", width: 320, height: 180, renderTargetEnabled: true }),
       ]));
       expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });
       const snapshot = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [
@@ -137,8 +142,9 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       const inputReceipt = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 2 });
       expect(inputReceipt).toMatchObject({ sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), releasePhysicsFrame: inputReceipt.acceptedPhysicsFrame + 2, actionState: true });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
-      const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png" }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
-      await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot)).rejects.toMatchObject({ code: "ENOENT" });
+      const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "." }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
+      const subShot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5-subviewport.png", viewportPath: "SubViewport", afterRenderFrames: 3 }); expect(subShot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "SubViewport" }); subArtifactRoot = await verifyScreenshotArtifact(subShot, sessionId);
+      await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot!)).rejects.toMatchObject({ code: "ENOENT" }); await expect(stat(subArtifactRoot!)).rejects.toMatchObject({ code: "ENOENT" });
     } catch (error) { primary = error; if (error instanceof Error) { if (sessionId) try { error.message += `\nruntime: ${JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 }))}`; } catch { /* preserve primary failure */ } error.message += `\n${capture?.diagnostics()}`; } throw error; } finally { await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]); }
   }, 45_000);
 
