@@ -1,0 +1,19 @@
+# Line endings are part of this repository's contract: the runtime addon
+# fingerprint in server/src/runtime/contract.ts is a byte-exact SHA-256 over the
+# .gd sources, so a CRLF checkout on Windows would break `npm run verify:addon`
+# and the Windows CI matrix leg. Normalize every tracked text file to LF in the
+# index and in the working tree on all platforms.
+* text=auto eol=lf
+
+# Binary assets, should any be added later, must never be normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

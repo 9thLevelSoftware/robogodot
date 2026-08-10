@@ -9,8 +9,14 @@ const repositoryRoot = resolve(serverRoot, "..");
 const artifactRoot = join(serverRoot, ".artifacts", "runtime-release-gate");
 const artifactPath = join(artifactRoot, "manifest.json");
 const artifactDisplayPath = relative(repositoryRoot, artifactPath).replaceAll("\\", "/");
-const npmExecutable = process.platform === "win32" ? "npm.cmd" : "npm";
 const nodeExecutable = process.execPath;
+// Node refuses to spawn npm's Windows `.cmd` shim without a shell (EINVAL), and this gate stays
+// shell-free on purpose. `npm run` exports npm_execpath, so drive npm through its own CLI entry
+// point under the current Node binary; fall back to the shim only when invoked outside npm.
+const npmCliPath = process.env.npm_execpath;
+const npmViaNode = typeof npmCliPath === "string" && /\.[cm]?js$/i.test(npmCliPath);
+const npmExecutable = npmViaNode ? nodeExecutable : process.platform === "win32" ? "npm.cmd" : "npm";
+const npmArgs = (args) => (npmViaNode ? [npmCliPath, ...args] : args);
 const MAX_MANIFEST_BYTES = 64 * 1024;
 
 const GODOT_PATH = process.env.GODOT_PATH;
@@ -22,9 +28,9 @@ function step(key, command, executable, args, status = "pending") {
 
 function releasePlan() {
   return [
-    step("addon-fingerprint", "npm run verify:addon", npmExecutable, ["run", "verify:addon"]),
-    step("typecheck", "npm run typecheck", npmExecutable, ["run", "typecheck"]),
-    step("unit-tests", "npm run test:runtime:unit", npmExecutable, ["run", "test:runtime:unit"]),
+    step("addon-fingerprint", "npm run verify:addon", npmExecutable, npmArgs(["run", "verify:addon"])),
+    step("typecheck", "npm run typecheck", npmExecutable, npmArgs(["run", "typecheck"])),
+    step("unit-tests", "npm run test:runtime:unit", npmExecutable, npmArgs(["run", "test:runtime:unit"])),
     step(
       "gdscript-bridge-smoke",
       "node ../tests/godot/run-smoke.mjs",
@@ -36,24 +42,24 @@ function releasePlan() {
       "socket-live-suite",
       "npm run test:runtime:live",
       npmExecutable,
-      ["run", "test:runtime:live"],
+      npmArgs(["run", "test:runtime:live"]),
       GODOT_PATH ? "pending" : "skipped",
     ),
     step(
       "forced-file-live-suite",
       "npm run test:runtime:forced-file",
       npmExecutable,
-      ["run", "test:runtime:forced-file"],
+      npmArgs(["run", "test:runtime:forced-file"]),
       GODOT_PATH ? "pending" : "skipped",
     ),
     step(
       "consumer-live-suite",
       "npm run test:runtime:consumer",
       npmExecutable,
-      ["run", "test:runtime:consumer"],
+      npmArgs(["run", "test:runtime:consumer"]),
       consumerProjectPath ? "pending" : "skipped",
     ),
-    step("documentation-check", "npm run docs:check", npmExecutable, ["run", "docs:check"]),
+    step("documentation-check", "npm run docs:check", npmExecutable, npmArgs(["run", "docs:check"])),
   ];
 }
 
@@ -76,10 +82,13 @@ async function prepareArtifacts() {
 function runCommand(command) {
   return new Promise((resolveResult) => {
     let settled = false;
-    const finish = (exitCode) => {
+    // Child output stays suppressed so runtime credentials can never reach a CI log. A spawn error
+    // code is produced by Node, not the child, so reporting it leaks nothing and keeps a failure
+    // that never started the command distinguishable from one the command itself returned.
+    const finish = (exitCode, spawnError) => {
       if (settled) return;
       settled = true;
-      resolveResult({ exitCode: Number.isInteger(exitCode) ? exitCode : 1 });
+      resolveResult({ exitCode: Number.isInteger(exitCode) ? exitCode : 1, spawnError });
     };
 
     let child;
@@ -90,11 +99,11 @@ function runCommand(command) {
         stdio: "ignore",
         windowsHide: true,
       });
-    } catch {
-      finish(1);
+    } catch (error) {
+      finish(1, error?.code ?? "spawn failed");
       return;
     }
-    child.once("error", () => finish(1));
+    child.once("error", (error) => finish(1, error?.code ?? "spawn failed"));
     child.once("exit", (code) => finish(code));
   });
 }
@@ -148,6 +157,7 @@ async function main() {
     }
     const result = await runCommand(current);
     current.exitCode = result.exitCode;
+    current.spawnError = result.spawnError;
     current.status = result.exitCode === 0 ? "passed" : "failed";
     if (current.status === "failed") failedStep = current;
   }
@@ -162,7 +172,8 @@ async function main() {
   }
 
   if (failedStep) {
-    process.stderr.write(`command: ${failedStep.command}\nexit code: ${failedStep.exitCode}\nartifact: ${artifactDisplayPath}\n`);
+    const spawnDetail = failedStep.spawnError ? `spawn error: ${failedStep.spawnError}\n` : "";
+    process.stderr.write(`command: ${failedStep.command}\nexit code: ${failedStep.exitCode}\n${spawnDetail}artifact: ${artifactDisplayPath}\n`);
     process.exitCode = 1;
     return;
   }

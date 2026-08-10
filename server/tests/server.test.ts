@@ -8,7 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 process.env.GODOT_MCP_TOKEN ??= "0123456789abcdef0123456789abcdef";
 
 describe("createServer", () => {
-  it("exposes exactly the 63 reviewed public tools and no aliases", async () => {
+  it("exposes exactly the 65 reviewed public tools and no aliases", async () => {
     const server = createServer({});
     const client = new Client({ name: "inventory", version: "1" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

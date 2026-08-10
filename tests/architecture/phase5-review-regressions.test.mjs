@@ -6,7 +6,9 @@ const read = (relativePath) => readFile(new URL(`../../${relativePath}`, import.
 
 const phase5Tools = [
   "godot_run_project", "godot_stop_project", "godot_run_output",
-  "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot",
+  "godot_runtime_status", "godot_runtime_viewports", "godot_runtime_scene_tree", "godot_runtime_get_node",
+  "godot_runtime_snapshot", "godot_runtime_physics_probe", "godot_runtime_input", "godot_runtime_input_observe",
+  "godot_runtime_wait_physics", "godot_runtime_screenshot", "godot_runtime_events",
   "godot_debug_launch", "godot_debug_set_breakpoints", "godot_debug_continue", "godot_debug_step", "godot_debug_stack", "godot_debug_inspect",
 ];
 
@@ -14,10 +16,17 @@ const phase5Contracts = [
   ["godot_run_project", "optional `scene`, optional `arguments`", '`{ sessionId, mode: "normal", pid, bridgeTransport?, startedAt }`', [false, false, false, true]],
   ["godot_stop_project", "`sessionId`", "`{ sessionId, alreadyStopped, graceful, forced, exit? }`; `exit` has `code`, `signal`, `at`, optional `error`", [false, true, true, true]],
   ["godot_run_output", "`sessionId`; `since` safe integer ≥0, default 0; `limit` 1–500, default 100", "`{ sessionId, running, exit?, records, next, lost, truncated }`; each record has `cursor`, `stream` (`stdout` or `stderr`), `at`, `text`, `truncated`", [true, false, false, true]],
+  ["godot_runtime_status", "`sessionId`", "`{ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2, addonFingerprint, engine, capabilities, physicsFrame, renderFrame }`; `engine` has `major`, `minor`, `patch`, `status`, and `capabilities` carries one literal `true` per bridge operation", [true, false, true, true]],
+  ["godot_runtime_viewports", "`sessionId`", "`{ sessionId, viewports }` bounded to 32; each viewport has `path`, `width`, `height`, `renderTargetEnabled`, optional `activeCamera`", [true, false, true, true]],
   ["godot_runtime_scene_tree", "`sessionId`; `maxDepth` 1–32, default 8", "`{ sessionId, nodes, truncated: { nodes, depth, bytes, children } }`; each node has `path`, `name`, `type`, `depth`", [true, false, true, true]],
   ["godot_runtime_get_node", "`sessionId`, node `path`, up to 64 allowlisted `properties`", "`{ sessionId, path, type, properties, omittedProperties }`", [true, false, true, true]],
-  ["godot_runtime_input", "`sessionId` and exactly one `action`, `key`, or `mouse_button` form; `holdMs` 0–2000", "`{ sessionId, accepted: true }`", [false, false, false, true]],
-  ["godot_runtime_screenshot", "`sessionId`; optional contained leaf `.png` name", '`{ sessionId, path, absolutePath, width, height, bytes, sha256, format: "png" }`', [false, false, false, true]],
+  ["godot_runtime_snapshot", "`sessionId`; up to 16 `nodes`, each a relative descendant `path` and up to 16 `fields`", "`{ sessionId, nodes, physicsFrame, renderFrame }`; each node has `path`, `class`, and `values` restricted to finite numbers, booleans, `null`, `Vector3`, or `Transform3D`", [true, false, true, true]],
+  ["godot_runtime_physics_probe", "`sessionId`, `type` `ray`, `overlap_box`, or `body_state`, with the exact fields that type requires (`from`/`to`, `transform`/`half_extents`, or `path`); `collision_mask` 0–4294967295, up to 32 `exclude` paths", "`{ sessionId, hit?, point?, normal?, collider_path?, collider_class?, collider_instance_id?, shape_index?, results?, collision_layer?, collision_mask?, shapes? }`, with `results` and `shapes` bounded to 32", [true, false, false, true]],
+  ["godot_runtime_input", "`sessionId` and exactly one `action`, `key`, or `mouse_button` form; `holdMs` 0–2000 or `holdPhysicsFrames` 0–240, never both", "`{ sessionId, accepted: true, inputSequence, acceptedPhysicsFrame, releasePhysicsFrame?, actionState }`", [false, false, false, true]],
+  ["godot_runtime_input_observe", "`sessionId`, one bounded `input` payload, `waitPhysicsFrames` 1–240 (default 1), up to 16 `snapshotNodes`", "`{ sessionId, receipt, before, after, waitedPhysicsFrames }`, where `receipt` is the input receipt and `before`/`after` are complete snapshot pages", [false, false, false, true]],
+  ["godot_runtime_wait_physics", "`sessionId`, `frames` 1–240", "`{ sessionId, waitedFrames, physicsFrame, renderFrame }`", [true, false, false, true]],
+  ["godot_runtime_screenshot", "`sessionId`; optional contained leaf `.png` name; optional relative `viewportPath`; `afterRenderFrames` 0–3, default 1", '`{ sessionId, path, absolutePath, width, height, bytes, renderFrame, sha256, format: "png", viewportPath, activeCamera? }`', [false, false, false, true]],
+  ["godot_runtime_events", "`sessionId`; `since` safe integer ≥0, default 0; `limit` 1–500, default 100", "`{ events, next, lost, truncated }`; each event has `cursor`, `at`, `severity`, `component`, `operation`, `code`, and optional `transport`, `requestId`, `retryable`", [true, false, false, true]],
   ["godot_debug_launch", "optional `scene`, optional `arguments`; up to 32 unique initial breakpoint groups `{ path, lines }` and 500 total lines; `timeoutMs` 100–60000, default 15000", '`{ sessionId, mode: "debug", state: "debug_ready", pid, bridgeTransport?, startedAt, capabilities }`, where `capabilities` contains strict booleans for configuration-done, terminate, and variable paging', [false, false, false, true]],
   ["godot_debug_set_breakpoints", "`sessionId`, one contained project-relative `.gd` `path`, up to 500 unique positive `lines`", "`{ sessionId, path, breakpoints }` with the adapter's bounded replaced results", [false, false, true, true]],
   ["godot_debug_continue", "`sessionId`, stopped `thread` reference", "`{ sessionId, resumed: true }`", [false, false, false, true]],
@@ -35,23 +44,23 @@ function parsePhase5ContractRows(readme) {
   });
 }
 
-test("Phase 5 runbook documents the exact 13-tool contract within the public inventory", async () => {
+test("Phase 5 runbook documents the exact 20-tool contract within the public inventory", async () => {
   const [readme, runtimeTools, debugTools, serverTest] = await Promise.all([
     read("README.md"), read("server/src/tools/runtime.ts"), read("server/src/tools/debug.ts"), read("server/tests/server.test.ts"),
   ]);
   assert.match(readme, /Phase 5/);
-  assert.match(readme, /exactly 58 public tools/i);
+  assert.match(readme, /exactly 65 public tools/i);
   for (const name of phase5Tools) {
     assert.match(readme, new RegExp(`\\b${name}\\b`), `README tool: ${name}`);
     assert.match(`${runtimeTools}\n${debugTools}`, new RegExp(`name: "${name}"`), `registered tool: ${name}`);
   }
   const registered = [...serverTest.matchAll(/"(godot_[a-z0-9_]+)"/g)].map((match) => match[1]);
-  const inventory = readme.match(/<!-- exact-58-tool-inventory -->([^]*?)<!-- \/exact-58-tool-inventory -->/)?.[1] ?? "";
+  const inventory = readme.match(/<!-- exact-65-tool-inventory -->([^]*?)<!-- \/exact-65-tool-inventory -->/)?.[1] ?? "";
   const documented = [...inventory.matchAll(/`(godot_[a-z0-9_]+)`/g)].map((match) => match[1]);
-  assert.equal(new Set(documented).size, 58);
-  assert.deepEqual(documented.slice(0, 51), registered.slice(0, 51));
+  assert.equal(new Set(documented).size, 65);
+  assert.deepEqual(documented, registered.slice(0, documented.length));
 
-  assert.deepEqual(parsePhase5ContractRows(readme), phase5Contracts, "all 13 rows must bind exact tool, inputs, output, and four annotations");
+  assert.deepEqual(parsePhase5ContractRows(readme), phase5Contracts, "all 20 rows must bind exact tool, inputs, output, and four annotations");
   assert.match(readme, /32 arguments[^\n]*1,024 UTF-8 bytes[^\n]*8,192 total UTF-8 bytes/i);
   assert.match(readme, /readOnlyHint[^\n]*destructiveHint[^\n]*idempotentHint[^\n]*openWorldHint/i);
   assert.match(readme, /structuredContent[^\n]*omitted[^\n]*error/i);

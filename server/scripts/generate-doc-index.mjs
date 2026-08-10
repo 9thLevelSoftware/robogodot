@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildDocsIndex, DOC_SOURCE, DOC_SOURCE_URL, verifyDocsManifest } from "../dist/docs/class-docs.js";
@@ -54,7 +54,9 @@ try {
   const actualHash = createHash("sha256").update(archiveBytes).digest("hex");
   if (actualHash !== DOC_SOURCE.sourceArchiveSha256) throw new Error(`Archive SHA-256 mismatch: expected ${DOC_SOURCE.sourceArchiveSha256}, got ${actualHash}`);
   await inspectTarGz(archiveBytes);
-  await exec("tar", ["-xzf", archive, "-C", workspace]);
+  // GNU tar reads a drive-lettered `-f` argument as a remote `host:path`, so pass the archive as a
+  // bare basename from its own directory. Only `-f` is parsed that way, so `-C` may stay absolute.
+  await exec("tar", ["-xzf", basename(archive), "-C", workspace], { cwd: dirname(archive) });
   const topLevel = (await readdir(workspace, { withFileTypes: true })).find((entry) => entry.isDirectory() && entry.name.startsWith("godot-"));
   if (!topLevel) throw new Error("Pinned archive did not contain the expected source directory");
   const root = join(workspace, topLevel.name);
