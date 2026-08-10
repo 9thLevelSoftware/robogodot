@@ -5,13 +5,15 @@ import { cp, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { JsonRpcClient } from "../src/bridge/ws-client.js";
 import { resolveConfig } from "../src/config.js";
 import { createRuntimeService } from "../src/index.js";
 import { createLogger } from "../src/logger.js";
 import { createServer } from "../src/server.js";
 import { terminateWindowsProcessTree } from "../src/lsp/host.js";
+import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
+import { RUNTIME_ADDON_FINGERPRINT, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
 import { acquireWithCleanup, allocateLoopbackPort, captureBoundedOutput, createIsolatedGodotProject, createMinimalGodotEnvironment, launchWithPortRetry, liveTimeoutBudget, removeVerifiedIsolatedProject, runCleanupSteps, terminateProcessTree, waitForPidExit } from "./live-support.js";
 
 const godotPath = process.env.GODOT_PATH;
@@ -91,7 +93,8 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     const h = await harness(); let sessionId: string | undefined, pid: number | undefined, artifactRoot: string | undefined, subArtifactRoot: string | undefined, primary: unknown;
     try {
       const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
-      expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2 });
+      expect(launch.bridgeTransport).toBe("socket");
+      expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2, capabilities: expect.objectContaining({ scene_tree: true, snapshot: true, input_observe: true, physics_probe: true, viewports: true, screenshot: true }) });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 10_000 }).toContain("PHASE5_3D_READY");
       const tree = await call<RuntimeSceneTree>(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
       expect(tree.sessionId).toBe(sessionId);
@@ -110,6 +113,8 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
         expect.objectContaining({ path: "SubViewport", width: 320, height: 180, renderTargetEnabled: true }),
       ]));
       expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });
+      const settled = await call<any>(h.client, "godot_runtime_wait_physics", { sessionId, frames: 2 });
+      expect(settled).toMatchObject({ sessionId, waitedFrames: 2, physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
       const snapshot = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [
         { path: "CharacterBody3D", fields: ["position", "velocity", "is_on_floor"] },
         { path: "StaticBody3D", fields: ["collision_layer", "collision_mask"] },
@@ -131,28 +136,52 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       expect(bodyProbe).toMatchObject({ sessionId, collision_layer: 1, collision_mask: 1, shapes: [{ shape_type: "BoxShape3D", disabled: false, transform: { type: "Transform3D" } }] });
       const custom = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: ".", fields: ["jump_count", "position"] }] });
       expect(custom.nodes[0].values).toEqual({ position: { type: "Vector3", x: 0, y: 0, z: 0 } });
+      const unknownField = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: "CharacterBody3D", fields: ["not_a_runtime_field"] }] });
+      expect(unknownField.nodes[0].values).toEqual({});
+      expect(JSON.stringify(unknownField)).not.toContain(token);
       const waited = await call<any>(h.client, "godot_runtime_wait_physics", { sessionId, frames: 2 });
       expect(waited).toMatchObject({ sessionId, waitedFrames: 2, physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
-      const observed = await call<any>(h.client, "godot_runtime_input_observe", { sessionId, input: { kind: "action", action: "phase5_3d_jump", mode: "release" }, waitPhysicsFrames: 1, snapshotNodes: [{ path: "CharacterBody3D", fields: ["position", "velocity"] }] });
-      expect(observed).toMatchObject({ sessionId, receipt: { sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), actionState: false }, waitedPhysicsFrames: 1, before: { sessionId, physicsFrame: expect.any(Number) }, after: { sessionId, physicsFrame: expect.any(Number) } });
+      const observed = await call<any>(h.client, "godot_runtime_input_observe", { sessionId, input: { kind: "action", action: "phase5_3d_jump", mode: "release" }, waitPhysicsFrames: 60, snapshotNodes: [{ path: "CharacterBody3D", fields: ["position", "velocity", "is_on_floor"] }] });
+      expect(observed).toMatchObject({ sessionId, receipt: { sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), actionState: false }, waitedPhysicsFrames: 60, before: { sessionId, physicsFrame: expect.any(Number) }, after: { sessionId, physicsFrame: expect.any(Number) } });
+      expect(observed.after.physicsFrame - observed.before.physicsFrame).toBeGreaterThanOrEqual(60);
+      expect(observed.after.nodes).toEqual(expect.arrayContaining([{ path: "CharacterBody3D", class: "CharacterBody3D", values: expect.objectContaining({ is_on_floor: expect.any(Boolean) }) }]));
       const missing = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "MissingNode", fields: ["position"] }] } });
       expect(missing.isError).toBe(true);
+      expect(missing.structuredContent).toBeUndefined();
+      expect(String((((missing as any).content ?? [])[0] as any)?.text ?? "")).not.toContain(token);
       const escaped = await h.client.callTool({ name: "godot_runtime_snapshot", arguments: { sessionId, nodes: [{ path: "../escape", fields: ["position"] }] } });
       expect(escaped.isError).toBe(true);
+      expect(escaped.structuredContent).toBeUndefined();
+      expect(String((((escaped as any).content ?? [])[0] as any)?.text ?? "")).not.toContain(token);
+      const diagnostics = await call<any>(h.client, "godot_runtime_events", { sessionId, since: 0, limit: 500 });
+      expect(diagnostics).toMatchObject({ events: expect.any(Array), next: expect.any(Number), lost: expect.any(Number), truncated: expect.any(Boolean) });
+      expect(diagnostics.events).toEqual(expect.arrayContaining([expect.objectContaining({ component: "bridge", operation: "runtime.snapshot", code: expect.any(String), cursor: expect.any(Number) })]));
+      const afterDiagnostics = await call<any>(h.client, "godot_runtime_events", { sessionId, since: diagnostics.next, limit: 500 });
+      expect(afterDiagnostics.events.every((event: any) => event.cursor >= diagnostics.next)).toBe(true);
       const inputReceipt = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 2 });
       expect(inputReceipt).toMatchObject({ sessionId, accepted: true, inputSequence: expect.any(Number), acceptedPhysicsFrame: expect.any(Number), releasePhysicsFrame: inputReceipt.acceptedPhysicsFrame + 2, actionState: true });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 5000 }).toContain("PHASE5_3D_JUMP:1");
-      const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "." }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId);
-      const subShot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5-subviewport.png", viewportPath: "SubViewport", afterRenderFrames: 3 }); expect(subShot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "SubViewport" }); subArtifactRoot = await verifyScreenshotArtifact(subShot, sessionId);
+      const invalidPhysics = await h.client.callTool({ name: "godot_runtime_physics_probe", arguments: { sessionId, type: "ray", from: { type: "Vector3", x: 0, y: 0, z: 0 }, to: { type: "Vector3", x: 20_000, y: 0, z: 0 } } });
+      expect(invalidPhysics.isError).toBe(true);
+      expect(invalidPhysics.structuredContent).toBeUndefined();
+      expect(String((((invalidPhysics as any).content ?? [])[0] as any)?.text ?? "")).not.toContain(token);
+      const seededUnsafe = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "unsafe.png", afterRenderFrames: 0 });
+      expect(seededUnsafe.path).toBe("shots/unsafe.png");
+      const unsafeScreenshot = await h.client.callTool({ name: "godot_runtime_screenshot", arguments: { sessionId, name: "unsafe.png" } });
+      expect(unsafeScreenshot.structuredContent).toBeUndefined();
+      const unsafeScreenshotText = String((((unsafeScreenshot as any).content ?? [])[0] as any)?.text ?? "");
+      expect(unsafeScreenshotText.length).toBeGreaterThan(0);
+      expect(unsafeScreenshotText).not.toContain(token);
+      const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5.png" }); expect(shot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "." }); artifactRoot = await verifyScreenshotArtifact(shot, sessionId!);
+      const subShot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5-subviewport.png", viewportPath: "SubViewport", afterRenderFrames: 3 }); expect(subShot).toMatchObject({ width: 320, height: 180, format: "png", viewportPath: "SubViewport" }); subArtifactRoot = await verifyScreenshotArtifact(subShot, sessionId!);
+      const heldInput = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 120 });
+      expect(heldInput).toMatchObject({ sessionId, accepted: true, actionState: true, acceptedPhysicsFrame: expect.any(Number), releasePhysicsFrame: expect.any(Number) });
       await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000); await expect(stat(artifactRoot!)).rejects.toMatchObject({ code: "ENOENT" }); await expect(stat(subArtifactRoot!)).rejects.toMatchObject({ code: "ENOENT" });
     } catch (error) { primary = error; if (error instanceof Error) { if (sessionId) try { error.message += `\nruntime: ${JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 }))}`; } catch { /* preserve primary failure */ } error.message += `\n${capture?.diagnostics()}`; } throw error; } finally { await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]); }
   }, 45_000);
 
-  test("file fallback returns the same 3D scene-tree contract", async () => {
-    const filePort = await allocateLoopbackPort();
-    const blocker = createNetServer(socket => socket.destroy());
-    await new Promise<void>((resolveListen, reject) => { blocker.once("error", reject); blocker.listen(filePort, "127.0.0.1", () => resolveListen()); });
-    const h = await harness(filePort);
+  test("transport loss after input dispatch fails closed without replaying or leaking the token", async () => {
+    const h = await harness();
     let sessionId: string | undefined;
     let pid: number | undefined;
     let primary: unknown;
@@ -160,7 +189,39 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" });
       sessionId = launch.sessionId;
       pid = launch.pid;
+      expect(launch.bridgeTransport).toBe("socket");
+      const receipt = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 120 });
+      expect(receipt).toMatchObject({ sessionId, accepted: true, actionState: true });
+      process.kill(pid!, "SIGKILL");
+      await waitForPidExit(pid!, 7000);
+      const lost = await h.client.callTool({ name: "godot_runtime_input", arguments: { sessionId, kind: "action", action: "phase5_3d_jump", mode: "release" } });
+      expect(lost.isError).toBe(true);
+      expect(lost.structuredContent).toBeUndefined();
+      expect(String((((lost as any).content ?? [])[0] as any)?.text ?? "")).not.toContain(token);
+    } catch (error) {
+      primary = error;
+      throw error;
+    } finally {
+      await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]);
+    }
+  }, 45_000);
+
+  test("forced file transport proves the complete launch-health-tree-snapshot-input-physics-viewport-cleanup matrix", async () => {
+    const filePort = await allocateLoopbackPort();
+    const blocker = createNetServer(socket => socket.destroy());
+    await new Promise<void>((resolveListen, reject) => { blocker.once("error", reject); blocker.listen(filePort, "127.0.0.1", () => resolveListen()); });
+    const h = await harness(filePort);
+    let sessionId: string | undefined;
+    let pid: number | undefined;
+    let artifactRoot: string | undefined;
+    let subArtifactRoot: string | undefined;
+    let primary: unknown;
+    try {
+      const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" });
+      sessionId = launch.sessionId;
+      pid = launch.pid;
       expect(launch.bridgeTransport).toBe("file");
+      expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2, capabilities: expect.objectContaining({ scene_tree: true, snapshot: true, input_observe: true, physics_probe: true, viewports: true, screenshot: true }) });
       const tree = await call<RuntimeSceneTree>(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
       expect(tree.sessionId).toBe(sessionId);
       expect(tree.truncated).toEqual({ nodes: false, depth: false, bytes: false, children: false });
@@ -168,15 +229,52 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
         { path: ".", name: "RuntimeFixture3D", type: "Node3D", depth: 0 },
         { path: "CharacterBody3D", name: "CharacterBody3D", type: "CharacterBody3D", depth: 1 },
         { path: "StaticBody3D", name: "StaticBody3D", type: "StaticBody3D", depth: 1 },
-        { path: "StaticBody3D/CollisionShape3D", name: "CollisionShape3D", type: "CollisionShape3D", depth: 2 },
+        { path: "SubViewport", name: "SubViewport", type: "SubViewport", depth: 1 },
       ]));
+      await call(h.client, "godot_runtime_wait_physics", { sessionId, frames: 2 });
+      const snapshot = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: "CharacterBody3D", fields: ["position", "velocity", "is_on_floor"] }] });
+      expect(snapshot.nodes).toEqual(expect.arrayContaining([{ path: "CharacterBody3D", class: "CharacterBody3D", values: expect.objectContaining({ position: { type: "Vector3", x: 0, y: 1, z: 0 }, velocity: { type: "Vector3", x: 0, y: 0, z: 0 }, is_on_floor: expect.any(Boolean) }) }]));
+      const probeVector = (x: number, y: number, z: number) => ({ type: "Vector3", x, y, z });
+      const rayProbe = await call<any>(h.client, "godot_runtime_physics_probe", { sessionId, type: "ray", from: probeVector(0, 2, 0), to: probeVector(0, -1, 0), collision_mask: 1, exclude: ["CharacterBody3D"] });
+      expect(rayProbe).toMatchObject({ sessionId, hit: true, collider_path: "StaticBody3D", collider_class: "StaticBody3D", normal: { type: "Vector3", y: 1 } });
+      const observed = await call<any>(h.client, "godot_runtime_input_observe", { sessionId, input: { kind: "action", action: "phase5_3d_jump", mode: "release" }, waitPhysicsFrames: 60, snapshotNodes: [{ path: "CharacterBody3D", fields: ["is_on_floor"] }] });
+      expect(observed).toMatchObject({ sessionId, receipt: { sessionId, accepted: true }, waitedPhysicsFrames: 60, before: { sessionId, physicsFrame: expect.any(Number) }, after: { sessionId, physicsFrame: expect.any(Number) } });
+      expect(observed.after.physicsFrame - observed.before.physicsFrame).toBeGreaterThanOrEqual(60);
+      expect(observed.after.nodes).toEqual(expect.arrayContaining([expect.objectContaining({ path: "CharacterBody3D", values: expect.objectContaining({ is_on_floor: expect.any(Boolean) }) })]));
+      const diagnostics = await call<any>(h.client, "godot_runtime_events", { sessionId, since: 0, limit: 500 });
+      const nextDiagnostics = await call<any>(h.client, "godot_runtime_events", { sessionId, since: diagnostics.next, limit: 500 });
+      expect(nextDiagnostics.events.every((event: any) => event.cursor >= diagnostics.next)).toBe(true);
+      const invalidPhysics = await h.client.callTool({ name: "godot_runtime_physics_probe", arguments: { sessionId, type: "ray", from: probeVector(0, 0, 0), to: probeVector(20_000, 0, 0) } });
+      expect(invalidPhysics.isError).toBe(true);
+      expect(String((((invalidPhysics as any).content ?? [])[0] as any)?.text ?? "")).not.toContain(token);
+      const unknownField = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: "CharacterBody3D", fields: ["not_a_runtime_field"] }] });
+      expect(unknownField.nodes[0].values).toEqual({});
+      const seededUnsafe = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "unsafe.png", afterRenderFrames: 0 });
+      expect(seededUnsafe.path).toBe("shots/unsafe.png");
+      const unsafeScreenshot = await h.client.callTool({ name: "godot_runtime_screenshot", arguments: { sessionId, name: "unsafe.png" } });
+      expect(unsafeScreenshot.structuredContent).toBeUndefined();
+      const unsafeScreenshotText = String((((unsafeScreenshot as any).content ?? [])[0] as any)?.text ?? "");
+      expect(unsafeScreenshotText.length).toBeGreaterThan(0);
+      expect(unsafeScreenshotText).not.toContain(token);
+      const shot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5-file.png", afterRenderFrames: 3 });
+      artifactRoot = await verifyScreenshotArtifact(shot, sessionId!);
+      const subShot = await call<any>(h.client, "godot_runtime_screenshot", { sessionId, name: "phase5-file-subviewport.png", viewportPath: "SubViewport", afterRenderFrames: 3 });
+      subArtifactRoot = await verifyScreenshotArtifact(subShot, sessionId!);
+      const heldInput = await call<any>(h.client, "godot_runtime_input", { sessionId, kind: "action", action: "phase5_3d_jump", mode: "press_release", holdPhysicsFrames: 120 });
+      expect(heldInput).toMatchObject({ sessionId, accepted: true, actionState: true, acceptedPhysicsFrame: expect.any(Number), releasePhysicsFrame: expect.any(Number) });
+      await call(h.client, "godot_stop_project", { sessionId });
+      sessionId = undefined;
+      await waitForPidExit(pid!, 7000);
+      await expect(stat(artifactRoot!)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(subArtifactRoot!)).rejects.toMatchObject({ code: "ENOENT" });
     } catch (error) {
       primary = error;
+      if (error instanceof Error) error.message += `\n${capture?.diagnostics()}`;
       throw error;
     } finally {
       await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, async () => { if (blocker.listening) await new Promise<void>(resolveClose => blocker.close(() => resolveClose())); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]);
     }
-  }, 45_000);
+  }, 60_000);
 
   test("debug run attaches, breaks, inspects local 42, steps, continues, and stops", async () => {
     const h = await harness(); let sessionId: string | undefined, pid: number | undefined, primary: unknown;
@@ -195,4 +293,52 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
       await call(h.client, "godot_stop_project", { sessionId }); sessionId = undefined; await waitForPidExit(pid!, 7000);
     } catch (error) { primary = error; if (error instanceof Error) error.message += `\n${capture?.diagnostics()}`; throw error; } finally { await runCleanupSteps(primary, [async () => { if (sessionId) await call(h.client, "godot_stop_project", { sessionId }); }, () => h.close(), async () => { if (pid) await waitForPidExit(pid, 7000); }]); }
   }, 60_000);
+});
+
+describe("phase5 destructive-negative runtime contracts", () => {
+  const sessionId = "d".repeat(32);
+  const failureToken = "phase5-negative-token-0123456789abcdef";
+  const healthy = () => ({
+    manifestVersion: 2,
+    protocolVersion: 2,
+    addonFingerprint: RUNTIME_ADDON_FINGERPRINT,
+    engine: { major: 4, minor: 6, patch: 2, status: "stable" },
+    capabilities: Object.fromEntries(RUNTIME_CAPABILITIES.map(capability => [capability, true])),
+    physicsFrame: 1,
+    renderFrame: 1,
+  });
+  function coordinatorFor(request: (id: string, method: string, params: unknown, timeout: number) => Promise<unknown>) {
+    const child = { childId: "phase5-negative-child", pid: 42, startedAt: 1, running: true, output: vi.fn() };
+    const runner = { start: vi.fn().mockResolvedValue(child), stop: vi.fn().mockResolvedValue({ childId: child.childId, graceful: true, forced: false }) };
+    const bridge = { request: vi.fn(request), close: vi.fn().mockResolvedValue(undefined) };
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
+    const launch = coordinator.launch("normal", { godotPath: "godot", projectPath: "fixture" }, undefined, true);
+    coordinator.attachBridge(sessionId, bridge as any);
+    return { launch, runner };
+  }
+
+  test("wrong fingerprint fails closed and does not leak the token", async () => {
+    const response = { ...healthy(), addonFingerprint: "f".repeat(64) };
+    const { launch, runner } = coordinatorFor(async () => response);
+    const failure = await launch.catch(error => error);
+    expect(failure).toMatchObject({ code: "godot_error" });
+    expect(JSON.stringify(failure)).not.toContain(failureToken);
+    expect(runner.stop).toHaveBeenCalledWith("phase5-negative-child");
+  });
+
+  test("malformed response envelope fails closed without structured data or token leakage", async () => {
+    const { launch, runner } = coordinatorFor(async () => ({ type: "response", version: 2, sessionId, id: 1 }));
+    const failure = await launch.catch(error => error);
+    expect(failure).toMatchObject({ code: "godot_error" });
+    expect(JSON.stringify(failure)).not.toContain(failureToken);
+    expect(runner.stop).toHaveBeenCalledWith("phase5-negative-child");
+  });
+
+  test("delayed response timeout fails closed without leaking the token", async () => {
+    const { launch, runner } = coordinatorFor(async () => { throw new Error(`Runtime bridge request deadline exceeded: ${failureToken}`); });
+    const failure = await launch.catch(error => error);
+    expect(failure).toMatchObject({ code: "timeout" });
+    expect(JSON.stringify(failure)).not.toContain(failureToken);
+    expect(runner.stop).toHaveBeenCalledWith("phase5-negative-child");
+  });
 });

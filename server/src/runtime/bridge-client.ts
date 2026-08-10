@@ -50,6 +50,9 @@ function resultLimits(method: string) {
   return method === "runtime.scene_tree" ? { maxNodes: 10_000, maxArrayLength: 1000 } : undefined;
 }
 
+const SOCKET_RETRY_WINDOW_MS = 750;
+const SOCKET_RETRY_DELAY_MS = 25;
+
 export class RuntimeBridgeRemoteError extends Error {
   readonly bridgeCode: string;
   readonly retryable: boolean;
@@ -118,13 +121,16 @@ export class RuntimeBridgeClient {
 
   private async connectOnce(config: BridgeLaunchConfig): Promise<Transport> {
     await this.prepare(config); const value = this.secret!;
-    try { await this.connectSocket(value); this.transport = "socket"; }
-    catch (error) {
-      this.socket?.destroy(); this.socket = undefined; this.decoder = new FrameDecoder();
-      if (this.published || !(error instanceof SocketHandshakeError) || !error.fallbackEligible) throw error;
-      this.transport = "file";
+    const socketDeadline = Date.now() + SOCKET_RETRY_WINDOW_MS;
+    while (true) {
+      try { await this.connectSocket(value); this.transport = "socket"; return this.transport; }
+      catch (error) {
+        this.socket?.destroy(); this.socket = undefined; this.decoder = new FrameDecoder();
+        if (this.published || !(error instanceof SocketHandshakeError) || !error.fallbackEligible) throw error;
+        if (Date.now() >= socketDeadline) { this.transport = "file"; return this.transport; }
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(SOCKET_RETRY_DELAY_MS, Math.max(1, socketDeadline - Date.now()))));
+      }
     }
-    return this.transport;
   }
 
   async request<T>(sessionId: string, method: string, params: unknown, timeoutMs: number, requestOptions: RuntimeBridgeRequestOptions = {}): Promise<T> {

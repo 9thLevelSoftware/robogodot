@@ -24,10 +24,9 @@ interface LiveProject { projectPath: string; isolatedProjectPath: string; editor
 
 const godotPath = process.env.GODOT_PATH;
 const consumerProjectInput = process.env.GODOT_CONSUMER_PROJECT_PATH;
-const consumerScene = process.env.GODOT_CONSUMER_SCENE;
-// GODOT_CONSUMER_EXPECT_ROOT is intentionally not consumed here. Task 5 must introduce and assert this optional variable when scene-tree success is required.
-const consumerInputsPresent = [consumerProjectInput, consumerScene].some(value => value !== undefined);
-const consumerDescribe = consumerInputsPresent ? describe : describe.skip;
+const consumerScene = process.env.GODOT_CONSUMER_SCENE ?? "res://main.tscn";
+const consumerExpectedRoot = process.env.GODOT_CONSUMER_EXPECT_ROOT ?? ".";
+const consumerDescribe = consumerProjectInput ? describe : describe.skip;
 const fixtureDescribe = godotPath ? describe : describe.skip;
 const repository = resolve("..");
 const fixtureProjectSource = join(repository, "server", "tests", "fixtures", "godot_project", "phase5_3d");
@@ -66,9 +65,10 @@ function isContainedResPath(value: string): boolean {
 }
 
 function validateConsumerConfiguration(): void {
-  if (!consumerProjectInput || !consumerScene) throw new Error("GODOT_CONSUMER_PROJECT_PATH and GODOT_CONSUMER_SCENE must be set together.");
+  if (!consumerProjectInput) throw new Error("GODOT_CONSUMER_PROJECT_PATH must be set for consumer contract tests.");
   if (!godotPath) throw new Error("GODOT_PATH must be set when consumer inputs are provided.");
   if (!isContainedResPath(consumerScene)) throw new Error("GODOT_CONSUMER_SCENE must be a contained res:// path.");
+  if (consumerExpectedRoot !== "." && !isContainedResPath(`res://${consumerExpectedRoot}`)) throw new Error("GODOT_CONSUMER_EXPECT_ROOT must be a relative scene-tree path.");
 }
 
 function redactedDiagnostics(editor: { capture: ReturnType<typeof captureBoundedOutput> }): string {
@@ -244,7 +244,7 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
 
   afterAll(async () => { await cleanupLiveProject(consumerProject); }, PREPARE_TIMEOUT_MS);
 
-  test("launches the configured consumer scene through the public MCP path", async () => {
+  test("launches the configured consumer scene and proves health, expected root tree, snapshot, and cleanup", async () => {
     const h = await createHarness(consumerProject!, "runtime-consumer-live");
     let sessionId: string | undefined;
     let pid: number | undefined;
@@ -256,6 +256,15 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
       pid = launch.pid;
       expect(launch.mode).toBe("normal");
       expect(pid).toBeGreaterThan(0);
+      const health = await call<any>(h.client, "godot_runtime_status", { sessionId });
+      expect(health).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2 });
+      const tree = await call<RuntimeSceneTree>(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 });
+      expect(tree.sessionId).toBe(sessionId);
+      expect(tree.truncated).toEqual({ nodes: false, depth: false, bytes: false, children: false });
+      const expectedRoot = tree.nodes.find(node => node.path === consumerExpectedRoot);
+      expect(expectedRoot).toEqual(expect.objectContaining({ path: consumerExpectedRoot, name: expect.any(String), type: expect.any(String), depth: expect.any(Number) }));
+      const snapshot = await call<any>(h.client, "godot_runtime_snapshot", { sessionId, nodes: [{ path: consumerExpectedRoot, fields: [] }] });
+      expect(snapshot).toMatchObject({ sessionId, physicsFrame: expect.any(Number), renderFrame: expect.any(Number), nodes: [expect.objectContaining({ path: consumerExpectedRoot, class: expectedRoot!.type, values: {} })] });
     } catch (error) {
       primary = error;
       throw error;
@@ -263,28 +272,6 @@ consumerDescribe("consumer runtime scene-tree regression", () => {
       await runCleanupSteps(primary, [() => ownership.close()]);
     }
   }, 45_000);
-
-  test("returns the exact current invalid scene-tree response", async () => {
-    const h = await createHarness(consumerProject!, "runtime-consumer-live");
-    let sessionId: string | undefined;
-    let pid: number | undefined;
-    const ownership = retainRuntimeCleanup(h, () => sessionId, () => pid);
-    let primary: unknown;
-    try {
-      const launch = await call<LaunchResult>(h.client, "godot_run_project", { scene: consumerScene });
-      sessionId = launch.sessionId;
-      pid = launch.pid;
-      expect(launch.mode).toBe("normal");
-      expect(pid).toBeGreaterThan(0);
-      await assertCurrentSceneTreeFailure(h.client, sessionId);
-    } catch (error) {
-      primary = error;
-      throw error;
-    } finally {
-      await runCleanupSteps(primary, [() => ownership.close()]);
-    }
-  }, 45_000);
-  // Task 5 will turn this known-failure regression into a normal successful full-contract assertion.
 });
 
 fixtureDescribe("phase5 3D fixture runtime scene-tree regression", () => {
