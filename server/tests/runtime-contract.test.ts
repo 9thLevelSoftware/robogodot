@@ -82,7 +82,7 @@ describe("runtime v2 contract", () => {
       manifestVersion: 2,
       protocolVersion: 2,
       addonFingerprint: "8b4d32e190a9f8b13d0cf315fe58402e12425f8f2c8324ced198e61bdf40d3ef",
-      engine: { major: 4, minor: 5, patch: 0, status: "stable" },
+      engine: { major: 4, minor: 6, patch: 2, status: "stable" },
       capabilities: { scene_tree: true, get_node: true, input: true, input_observe: true, wait_physics: true, screenshot: true, snapshot: true, physics_probe: true, viewports: true },
       physicsFrame: 11,
       renderFrame: 12,

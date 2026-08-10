@@ -34,6 +34,8 @@ const WINDOWS_EXECUTABLES = [
 
 const UNIX_EXECUTABLES = ["godot4", "godot"];
 
+export const SUPPORTED_GODOT_MINOR = [6, 7] as const;
+
 function readPort(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];
   const value = raw === undefined ? fallback : Number(raw);

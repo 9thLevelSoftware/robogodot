@@ -146,7 +146,7 @@ function defaultHealth() {
     manifestVersion: 2,
     protocolVersion: 2,
     addonFingerprint: RUNTIME_ADDON_FINGERPRINT,
-    engine: { major: 4, minor: 5, patch: 0, status: "stable" },
+    engine: { major: 4, minor: 6, patch: 2, status: "stable" },
     capabilities: Object.fromEntries(RUNTIME_CAPABILITIES.map(capability => [capability, true])),
     physicsFrame: 1,
     renderFrame: 1,

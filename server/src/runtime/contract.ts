@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -75,11 +75,8 @@ export function getRuntimeAddonDir(): string {
 }
 
 export async function computeAddonFingerprint(addonDir: string): Promise<string> {
-  const files = (await readdir(addonDir))
-    .filter(file => file.endsWith(".gd") && file !== "runtime_contract.gd")
-    .sort();
   const hash = createHash("sha256");
-  for (const file of files) {
+  for (const file of [...RUNTIME_FINGERPRINT_FILES].sort()) {
     const content = await readFile(join(addonDir, file));
     hash.update(file);
     hash.update(content);

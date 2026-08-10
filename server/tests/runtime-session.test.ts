@@ -17,7 +17,7 @@ const healthResponse = () => ({
   manifestVersion: 2,
   protocolVersion: 2,
   addonFingerprint: RUNTIME_ADDON_FINGERPRINT,
-  engine: { major: 4, minor: 5, patch: 0, status: "stable" },
+  engine: { major: 4, minor: 6, patch: 2, status: "stable" },
   capabilities: Object.fromEntries(RUNTIME_CAPABILITIES.map(capability => [capability, true])),
   physicsFrame: 1,
   renderFrame: 1,
@@ -79,6 +79,23 @@ describe("RuntimeSessionCoordinator", () => {
     expect(bridge.request).toHaveBeenCalledWith("y".repeat(32), "runtime.health", {}, 5000);
     await coordinator.stop(session.id);
   });
+
+  it("reports unsupported engine versions as feature_disabled during health verification", async () => {
+    const unsupportedHealth = { ...healthResponse(), engine: { major: 4, minor: 8, patch: 0, status: "stable" } };
+    const bridge = healthyBridge(unsupportedHealth);
+    const runner = { start: vi.fn().mockResolvedValue(processView()), stop: vi.fn().mockResolvedValue({ childId: "child", graceful: true, forced: false }) };
+    const sessionId = "u".repeat(32);
+    const coordinator = new RuntimeSessionCoordinator({ runner: runner as any, sessionId: () => sessionId });
+    const launch = coordinator.launch("normal", options, undefined, true);
+    coordinator.attachBridge(sessionId, bridge);
+    await expect(launch).rejects.toMatchObject({
+      code: "feature_disabled",
+      data: { engine: { major: 4, minor: 8, patch: 0, status: "stable" } },
+    });
+    expect(runner.stop).toHaveBeenCalledWith("child");
+    expect(coordinator.state).toBe("idle");
+  });
+
   it.each(["prepare", "start", "connect"] as const)("enforces the shared debug deadline during %s and cleans a late resolution", async (stage) => {
     vi.useFakeTimers();
     let release!: (value: any) => void;

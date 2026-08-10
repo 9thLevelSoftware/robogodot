@@ -7,6 +7,7 @@ import type { OutputPage } from "./output-ring.js";
 import { DiagnosticRing, classifyBridgeError, type DiagnosticPage } from "./diagnostics.js";
 import { DapClient, type DapAttachOptions, type DapBreakpointGroup, type DapClientStatus, type DapReference } from "./dap-client.js";
 import { validateHealthResponse, type RuntimeHealthResponse } from "./contract.js";
+import { validateEngineCompatibility } from "./compatibility.js";
 
 export type RuntimeMode = "normal" | "debug";
 export type RuntimeSessionState = "idle" | "starting" | "running" | "debug_ready" | "stopping" | "failed";
@@ -172,6 +173,7 @@ export class RuntimeSessionCoordinator {
     let health: RuntimeHealthResponse;
     try { health = validateHealthResponse(raw); }
     catch { throw invalidBridge(); }
+    validateEngineCompatibility(health);
     await this.bridgeRequest(sessionId, "runtime.scene_tree", { maxDepth: 1 });
     return health;
   }
