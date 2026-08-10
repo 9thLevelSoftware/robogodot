@@ -189,6 +189,20 @@ For local live verification, `GODOT_PROJECT_PATH` must resolve to `tests/fixture
 
 The recorded local Phase 5 proof is Windows. Linux CI provisions `Xvfb :99` at 1280×720×24, exports `DISPLAY=:99`, and then runs Phase 5 as its own fail-closed step so screenshot acceptance uses a non-headless display. The workflow configuration is covered deterministically in repository tests; the hosted Linux execution remains CI evidence rather than a claim about this Windows workstation.
 
+## Runtime release gate
+
+The release gate is the blocking, auditable check for the server/addon pair. From the repository root:
+
+```sh
+cd server
+npm ci
+npm run runtime:release-gate
+```
+
+It runs in fixed order: addon fingerprint, TypeScript typecheck, runtime unit tests, GDScript bridge smoke (when `GODOT_PATH` is set), socket live suite, forced-file live suite, optional consumer suite (when `GODOT_CONSUMER_PROJECT_PATH` is set), and documentation check. Set `GODOT_PROJECT_PATH` when testing a specific fixture; a release candidate intended for live deployment must set `GODOT_PATH` to the pinned supported Godot executable. Without it, live checks are recorded as skipped rather than silently simulated.
+
+Each run writes the bounded manifest `server/.artifacts/runtime-release-gate/manifest.json`. On failure, the command prints only the failed command, exit code, and artifact path; it never prints environment variables, tokens, bridge configuration, or raw runtime output. Install, upgrade, verification, rollback, and incident procedures are in [the runtime release runbook](docs/runbooks/runtime-release.md).
+
 ## Resources and prompts
 
 | Surface | Purpose |

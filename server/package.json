@@ -25,7 +25,9 @@
     "pretest:runtime:unit": "npm run verify:addon",
     "test:runtime:unit": "vitest run tests/runtime-*.test.ts",
     "pretest:runtime:live": "npm run verify:addon",
-    "test:runtime:live": "vitest run tests/live-phase5.test.ts tests/live-runtime-file-fallback.test.ts tests/live-runtime-consumer.test.ts",
+    "test:runtime:live": "vitest run tests/live-phase5.test.ts",
+    "test:runtime:forced-file": "vitest run tests/live-runtime-file-fallback.test.ts",
+    "test:runtime:consumer": "vitest run tests/live-runtime-consumer.test.ts",
     "test:live": "vitest run tests/live-godot.test.ts",
     "test:live:phase3": "vitest run tests/live-phase3.test.ts",
     "test:live:phase4": "vitest run tests/live-phase4.test.ts",
@@ -40,7 +42,8 @@
     "lint": "tsc --noEmit",
     "start": "node dist/index.js",
     "docs:generate": "npm run build && node scripts/generate-doc-index.mjs",
-    "docs:check": "npm run build && node scripts/generate-doc-index.mjs --check"
+    "docs:check": "npm run build && node scripts/generate-doc-index.mjs --check",
+    "runtime:release-gate": "node scripts/runtime-release-gate.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",

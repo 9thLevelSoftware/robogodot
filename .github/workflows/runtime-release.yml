@@ -1,0 +1,101 @@
+name: Runtime release gate
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+      - '*-rc*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+  GODOT_VERSION: '4.6.2'
+  GODOT_LINUX_SHA256: 30e6b6d141f0cd5bebd629ad1d0ef1324e60091bb20662d026b402ba58c59937
+  GODOT_WINDOWS_SHA256: 14293422efb54b24a51f79d4cb55ab4001ef3d936e064a6c8af32e1f984024be
+
+jobs:
+  pull-request-quality:
+    name: Lint, unit, and security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Install server
+        working-directory: server
+        run: npm ci
+      - name: Lint
+        working-directory: server
+        run: npm run lint
+      - name: Unit tests
+        working-directory: server
+        run: npm run test:runtime:unit
+      - name: Security tests and dependency audit
+        working-directory: server
+        run: |
+          npm test -- --run tests/exec-guard.test.ts tests/fs-guard.test.ts tests/runtime-isolation.test.ts
+          npm audit --audit-level=high
+
+  supported-engine-live:
+    name: Godot ${{ matrix.godot }} live gate (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        godot: ['4.6.2']
+    env:
+      GODOT_PROJECT_PATH: ${{ github.workspace }}/tests/fixtures/godot_project
+      GODOT_VERSION: ${{ matrix.godot }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Install server
+        working-directory: server
+        run: npm ci
+      - name: Install Godot (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 --output godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          printf '%s  godot.zip\n' "$GODOT_LINUX_SHA256" | sha256sum --check --strict
+          unzip -q godot.zip -d .godot
+          printf 'GODOT_PATH=%s\n' "$PWD/.godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> "$GITHUB_ENV"
+      - name: Install Godot (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/godotengine/godot/releases/download/$env:GODOT_VERSION-stable/Godot_v$env:GODOT_VERSION-stable_win64.exe.zip" -OutFile godot.zip
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath godot.zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:GODOT_WINDOWS_SHA256) { throw "Godot archive SHA-256 mismatch" }
+          Expand-Archive godot.zip -DestinationPath .godot
+          "GODOT_PATH=$pwd\.godot\Godot_v$env:GODOT_VERSION-stable_win64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Runtime release gate (Linux)
+        if: runner.os == 'Linux'
+        working-directory: server
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" npm run runtime:release-gate
+      - name: Runtime release gate (Windows)
+        if: runner.os == 'Windows'
+        working-directory: server
+        run: npm run runtime:release-gate
+      - name: Upload release gate manifest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-release-gate-${{ matrix.os }}
+          path: server/.artifacts/runtime-release-gate/manifest.json
+          if-no-files-found: warn
