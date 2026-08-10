@@ -130,7 +130,7 @@ func _validated_request(request: Dictionary) -> Dictionary:
 	var id: Variant = request.get("id")
 	var valid_id: bool = (id is int or id is float) and is_finite(float(id)) and float(id) == floor(float(id)) and id > 0 and id <= 9007199254740991.0
 	var method: Variant = request.get("method"); var nonce: Variant = request.get("requestNonce"); var params_json: Variant = request.get("paramsJson"); var supplied: Variant = request.get("requestProof")
-	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.screenshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
+	if request.get("type") != "request" or request.get("version") != config.protocolVersion or request.get("sessionId") != config.sessionId or not valid_id or not method is String or method not in ["runtime.health", "runtime.scene_tree", "runtime.get_node", "runtime.input", "runtime.screenshot"] or not nonce is String or not _valid_nonce(nonce) or not params_json is String or params_json.to_utf8_buffer().size() > MAX_JSON or not supplied is String: return {"ok":false}
 	var request_label := "robogodot-request-v2" if int(config.protocolVersion) == Manifest.PROTOCOL_VERSION else "robogodot-request-v1"
 	var expected := _proof(request_label, [str(int(id)), method, nonce, params_json])
 	if not _fixed_equal(supplied, expected): return {"ok":false}
@@ -157,11 +157,25 @@ func _response_error(id: int, code: String, retryable: bool) -> Dictionary:
 
 func _dispatch(method: String, params: Dictionary) -> Dictionary:
 	match method:
+		"runtime.health": return _health()
 		"runtime.scene_tree": return _scene_bridge.scene_tree(scene, params)
 		"runtime.get_node": return _scene_bridge.get_node(scene, params)
 		"runtime.input": return _input_bridge.perform(params)
 		"runtime.screenshot": return _screenshot_bridge.capture(get_viewport(), config.sessionRoot.path_join("shots"), params)
 	return {"error":"method not found"}
+
+func _health() -> Dictionary:
+	var contract = preload("runtime_contract.gd")
+	var version := Engine.get_version_info()
+	return {
+		"manifestVersion": contract.MANIFEST_VERSION,
+		"protocolVersion": contract.PROTOCOL_VERSION,
+		"addonFingerprint": contract.ADDON_FINGERPRINT,
+		"engine": {"major": version.major, "minor": version.minor, "patch": version.patch, "status": version.status},
+		"capabilities": contract.capability_map(),
+		"physicsFrame": Engine.get_physics_frames(),
+		"renderFrame": Engine.get_frames_drawn(),
+	}
 
 func _proof(label: String, nonces: Array) -> String:
 	var parts: Array = [label, config.sessionId, str(int(config.protocolVersion))]; parts.append_array(nonces)

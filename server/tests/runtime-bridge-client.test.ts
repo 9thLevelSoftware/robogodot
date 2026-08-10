@@ -100,6 +100,14 @@ describe("RuntimeBridgeClient", () => {
     await client.close(); await bridge.close();
   });
 
+  it("authenticates a v2 runtime health request and returns contract capabilities", async () => {
+    const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2 });
+    const client = new RuntimeBridgeClient();
+    await client.connect(await fixtureV2(bridge.port));
+    await expect(client.request(SESSION, "runtime.health", {}, 1000)).resolves.toMatchObject({ manifestVersion: 2, protocolVersion: 2, addonFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true }, engine: expect.objectContaining({ major: expect.any(Number), minor: expect.any(Number), patch: expect.any(Number), status: expect.any(String) }), physicsFrame: expect.any(Number), renderFrame: expect.any(Number) });
+    await client.close(); await bridge.close();
+  });
+
   it("rejects a tampered v2 response payload even when the response arrives before a valid reply", async () => {
     const bridge = await MockRuntimeBridge.socket({ sessionId: SESSION, token: TOKEN, protocolVersion: 2 });
     const client = new RuntimeBridgeClient();

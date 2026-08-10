@@ -88,6 +88,7 @@ liveDescribe("Phase 5 public MCP runtime and attach-only DAP acceptance", () => 
     const h = await harness(); let sessionId: string | undefined, pid: number | undefined, artifactRoot: string | undefined, primary: unknown;
     try {
       const launch = await call<any>(h.client, "godot_run_project", { scene: "res://phase5_3d/main.tscn" }); sessionId = launch.sessionId; pid = launch.pid;
+      expect(await call<any>(h.client, "godot_runtime_status", { sessionId })).toMatchObject({ sessionId, ready: true, manifestVersion: 2, protocolVersion: 2 });
       await expect.poll(async () => JSON.stringify(await call(h.client, "godot_run_output", { sessionId, since: 0, limit: 500 })), { timeout: 10_000 }).toContain("PHASE5_3D_READY");
       expect(JSON.stringify(await call(h.client, "godot_runtime_scene_tree", { sessionId, maxDepth: 8 }))).toContain("RuntimeFixture3D");
       expect(await call<any>(h.client, "godot_runtime_get_node", { sessionId, path: ".", properties: ["position"] })).toMatchObject({ properties: { position: { type: "Vector3", x: 0, y: 0, z: 0 } } });

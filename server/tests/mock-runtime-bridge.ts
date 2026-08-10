@@ -2,6 +2,7 @@ import { readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { createHmac, randomBytes } from "node:crypto";
 import { encodeFrame, FrameDecoder, computeResponseProof } from "../src/runtime/bridge-protocol.js";
+import { RUNTIME_ADDON_FINGERPRINT, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
 
 interface Options {
   sessionId: string;
@@ -14,6 +15,8 @@ interface Options {
   readyDelayMs?: number;
   omitReady?: boolean;
   loseReadyAfterSend?: boolean;
+  health?: Record<string, any>;
+  healthDelayMs?: number;
 }
 
 export class MockRuntimeBridge {
@@ -102,12 +105,26 @@ export class MockRuntimeBridge {
     if (v.token !== undefined || v.sessionId !== this.options.sessionId || v.version !== version || v.requestProof !== expected) return;
     this.requests.push(v); this.ids.push(v.id); if (this.options.hold) return;
     for (const extra of this.beforeResponse?.(v) ?? []) await send(extra);
+    if (this.options.healthDelayMs && v.method === "runtime.health") await new Promise(resolve => setTimeout(resolve, this.options.healthDelayMs));
+    const data = v.method === "runtime.health" ? (this.options.health ?? defaultHealth()) : { ok: true };
     if (version === 2) {
       const responseNonce = randomBytes(32).toString("hex");
-      const result = { status: "ok", data: { ok: true } };
+      const result = { status: "ok", data };
       await send({ type: "response", version, sessionId: this.options.sessionId, id: v.id, responseNonce, responseProof: computeResponseProof(this.options.token, this.options.sessionId, v.id, responseNonce, JSON.stringify(result)), result });
-    } else await send({ type: "response", version, sessionId: this.options.sessionId, id: v.id, result: { ok: true } });
+    } else await send({ type: "response", version, sessionId: this.options.sessionId, id: v.id, result: data });
   }
+}
+
+function defaultHealth() {
+  return {
+    manifestVersion: 2,
+    protocolVersion: 2,
+    addonFingerprint: RUNTIME_ADDON_FINGERPRINT,
+    engine: { major: 4, minor: 5, patch: 0, status: "stable" },
+    capabilities: Object.fromEntries(RUNTIME_CAPABILITIES.map(capability => [capability, true])),
+    physicsFrame: 1,
+    renderFrame: 1,
+  };
 }
 
 function proof(token: string, label: string, session: string, version: number, ...fields: string[]) { return createHmac("sha256", token).update([label, session, String(version), ...fields].join("\n")).digest("hex"); }

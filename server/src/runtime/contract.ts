@@ -36,7 +36,7 @@ export const RUNTIME_FINGERPRINT_FILES = [
 ] as const;
 
 // Updated whenever the canonical runtime addon source changes.
-export const RUNTIME_ADDON_FINGERPRINT = "07335e783e162e6b64604c615d4b2173bb3c027ff26d75102a8667776ed280f6" as const;
+export const RUNTIME_ADDON_FINGERPRINT = "0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57" as const;
 
 export const RESPONSE_PROOF_LABEL = "robogodot-response-v2" as const;
 export const REQUEST_PROOF_LABEL_V1 = "robogodot-request-v1" as const;
@@ -55,6 +55,16 @@ export interface RuntimeResponseError {
 export interface VerifiedV2Response {
   readonly result?: unknown;
   readonly error?: RuntimeResponseError;
+}
+
+export interface RuntimeHealthResponse {
+  readonly manifestVersion: 2;
+  readonly protocolVersion: 2;
+  readonly addonFingerprint: string;
+  readonly engine: { major: number; minor: number; patch: number; status: string };
+  readonly capabilities: Record<RuntimeCapability, true>;
+  readonly physicsFrame: number;
+  readonly renderFrame: number;
 }
 
 export function getRuntimeAddonDir(): string {
@@ -82,6 +92,68 @@ export function validateRuntimeCapabilities(value: unknown): asserts value is re
   if (!Array.isArray(value) || value.length !== RUNTIME_CAPABILITIES.length || value.some(capability => typeof capability !== "string") || value.some((capability, index) => capability !== RUNTIME_CAPABILITIES[index])) {
     throw new Error("Runtime capabilities do not match the v2 contract.");
   }
+}
+
+export function validateHealthResponse(value: unknown): RuntimeHealthResponse {
+  const root = healthRecord(value, "response");
+  if (healthOwn(root, "manifestVersion") !== RUNTIME_MANIFEST_VERSION) throw new Error("Runtime health manifest version mismatch.");
+  if (healthOwn(root, "protocolVersion") !== RUNTIME_PROTOCOL_VERSION) throw new Error("Runtime health protocol version mismatch.");
+  const addonFingerprint = healthOwn(root, "addonFingerprint");
+  if (addonFingerprint !== RUNTIME_ADDON_FINGERPRINT) throw new Error("Runtime health addon fingerprint mismatch.");
+
+  const engine = healthRecord(healthOwn(root, "engine"), "engine");
+  const major = healthInteger(engine, "major");
+  const minor = healthInteger(engine, "minor");
+  const patch = healthInteger(engine, "patch");
+  const status = healthOwn(engine, "status");
+  if (typeof status !== "string" || status.length === 0 || status.length > 128) throw new Error("Runtime health engine status is invalid.");
+
+  const rawCapabilities = healthOwn(root, "capabilities");
+  const capabilities: Record<RuntimeCapability, true> = Object.create(null) as Record<RuntimeCapability, true>;
+  if (Array.isArray(rawCapabilities)) {
+    validateRuntimeCapabilities(rawCapabilities);
+    for (const capability of RUNTIME_CAPABILITIES) capabilities[capability] = true;
+  } else {
+    const map = healthRecord(rawCapabilities, "capabilities");
+    const keys = Object.keys(map);
+    if (keys.length !== RUNTIME_CAPABILITIES.length || keys.some(key => !(RUNTIME_CAPABILITIES as readonly string[]).includes(key))) throw new Error("Runtime health capabilities do not match the v2 contract.");
+    for (const capability of RUNTIME_CAPABILITIES) {
+      if (healthOwn(map, capability) !== true) throw new Error("Runtime health capabilities do not match the v2 contract.");
+      capabilities[capability] = true;
+    }
+  }
+
+  const physicsFrame = healthFrame(root, "physicsFrame");
+  const renderFrame = healthFrame(root, "renderFrame");
+  return Object.freeze({
+    manifestVersion: RUNTIME_MANIFEST_VERSION,
+    protocolVersion: RUNTIME_PROTOCOL_VERSION,
+    addonFingerprint,
+    engine: Object.freeze({ major, minor, patch, status }),
+    capabilities: Object.freeze(capabilities),
+    physicsFrame,
+    renderFrame,
+  });
+}
+
+function healthRecord(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Runtime health ${field} is invalid.`);
+  return value as Record<string, unknown>;
+}
+function healthOwn(value: Record<string, unknown>, field: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, field);
+  if (!descriptor || !("value" in descriptor)) throw new Error(`Runtime health ${field} is missing.`);
+  return descriptor.value;
+}
+function healthInteger(value: Record<string, unknown>, field: string): number {
+  const result = healthOwn(value, field);
+  if (!Number.isSafeInteger(result) || (result as number) < 0) throw new Error(`Runtime health engine ${field} is invalid.`);
+  return result as number;
+}
+function healthFrame(value: Record<string, unknown>, field: string): number {
+  const result = healthOwn(value, field);
+  if (!Number.isSafeInteger(result) || (result as number) < 0) throw new Error(`Runtime health ${field} is invalid.`);
+  return result as number;
 }
 
 export function computeResponseProof(token: string, sessionId: string, id: number, responseNonce: string, payloadJson: string): string {

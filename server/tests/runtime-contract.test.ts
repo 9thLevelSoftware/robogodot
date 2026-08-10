@@ -9,6 +9,7 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   computeAddonFingerprint,
   getRuntimeAddonDir,
+  validateHealthResponse,
   validateV2ProtocolVersion,
 } from "../src/runtime/contract.js";
 import { verifyV2ResponseEnvelope, computeResponseProof } from "../src/runtime/bridge-protocol.js";
@@ -68,12 +69,27 @@ describe("runtime v2 contract", () => {
   it("computes the deterministic addon fingerprint", async () => {
     const fingerprint = await computeAddonFingerprint(ADDON_DIR);
     expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(fingerprint).toBe("07335e783e162e6b64604c615d4b2173bb3c027ff26d75102a8667776ed280f6");
+    expect(fingerprint).toBe("0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57");
   });
 
   it("rejects v1 when validating the v2 protocol contract", () => {
     expect(() => validateV2ProtocolVersion(1)).toThrow(/protocol/i);
     expect(() => validateV2ProtocolVersion(2)).not.toThrow();
+  });
+
+  it("validates an authenticated runtime health response", () => {
+    const health = {
+      manifestVersion: 2,
+      protocolVersion: 2,
+      addonFingerprint: "0985d9efbdf7a6b020f7255292d55c710f9f7852d7b4f9079967273bb9c0fb57",
+      engine: { major: 4, minor: 5, patch: 0, status: "stable" },
+      capabilities: { scene_tree: true, get_node: true, input: true, screenshot: true },
+      physicsFrame: 11,
+      renderFrame: 12,
+    };
+    expect(validateHealthResponse(health)).toEqual(health);
+    expect(() => validateHealthResponse({ ...health, addonFingerprint: "f".repeat(64) })).toThrow(/fingerprint/i);
+    expect(() => validateHealthResponse({ ...health, capabilities: undefined })).toThrow(/capabilities/i);
   });
 
   it("publishes addon fingerprint and capabilities in a v2 config", async () => {

@@ -5,6 +5,7 @@ import { GodotMcpError, redactRuntimeError } from "../errors.js";
 import type { ManagedProcess, ProcessStartOptions, ProcessRunner, StopResult } from "./process.js";
 import type { OutputPage } from "./output-ring.js";
 import { DapClient, type DapAttachOptions, type DapBreakpointGroup, type DapClientStatus, type DapReference } from "./dap-client.js";
+import { validateHealthResponse, type RuntimeHealthResponse } from "./contract.js";
 
 export type RuntimeMode = "normal" | "debug";
 export type RuntimeSessionState = "idle" | "starting" | "running" | "debug_ready" | "stopping" | "failed";
@@ -107,13 +108,13 @@ export class RuntimeSessionCoordinator {
   async debugStack(sessionId: string, thread?: DapReference, startFrame = 0): Promise<unknown> { const owned = this.getDebug(sessionId); const value = cloneJson(await owned.dap!.stack(thread, startFrame)) as Record<string, unknown>; return Object.freeze({ sessionId, stoppedGeneration: owned.dap!.status.stoppedGeneration, ...value }); }
   async debugInspect(sessionId: string, frame: DapReference, variables?: DapReference, start = 0): Promise<unknown> { const owned = this.getDebug(sessionId); const value = cloneJson(await owned.dap!.inspect(frame, variables, start)) as Record<string, unknown>; return Object.freeze({ sessionId, stoppedGeneration: owned.dap!.status.stoppedGeneration, ...value }); }
 
-  launch(mode: RuntimeMode, options: ProcessStartOptions, deadline?: number): Promise<RuntimeSessionSnapshot> {
+  launch(mode: RuntimeMode, options: ProcessStartOptions, deadline?: number, verifyHealth = false): Promise<RuntimeSessionSnapshot> {
     if (this.closing) return Promise.reject(runtimeError("Runtime coordinator is closing.", "Wait for shutdown to finish."));
     if (this.owned || this.launchWork) return Promise.reject(runtimeError("A runtime session is already starting or active.", "Stop the current runtime session before launching another."));
     this.lastStopped = undefined;
     const owned = this.createOwned(mode, false);
     this.owned = owned;
-    const rawWork = this.performLaunch(owned, options, deadline);
+    const rawWork = this.performLaunch(owned, options, deadline, verifyHealth);
     let work!: Promise<RuntimeSessionSnapshot>;
     work = rawWork.finally(() => { this.settleOperation(owned); if (owned.state === "failed" && !owned.process && !owned.bridge && owned.prepared.length === 0 && !owned.dap && !owned.lateCleanupPending) this.clear(owned); if (this.launchWork === work) this.launchWork = undefined; });
     this.launchWork = work;
@@ -144,6 +145,15 @@ export class RuntimeSessionCoordinator {
     if (owned.integrated && owned.operationPending) throw runtimeError("A runtime bridge cannot be manually attached while an integrated launch is pending.", "Wait for the integrated runtime connection to finish before attaching a bridge.");
     if (owned.bridge) throw runtimeError("A runtime bridge is already attached to this session.", "Stop the active runtime session before attaching a different bridge.");
     owned.bridge = { resource: bridge, inFlight: undefined, closed: false }; owned.bridgeRoot = sessionRoot; return snapshot(owned);
+  }
+
+  async healthCheck(sessionId: string): Promise<RuntimeHealthResponse> {
+    const raw = await this.bridgeRequest(sessionId, "runtime.health", {});
+    let health: RuntimeHealthResponse;
+    try { health = validateHealthResponse(raw); }
+    catch { throw invalidBridge(); }
+    await this.bridgeRequest(sessionId, "runtime.scene_tree", { maxDepth: 1 });
+    return health;
   }
 
   async sceneTree(sessionId: string, maxDepth: number): Promise<unknown> {
@@ -210,7 +220,7 @@ export class RuntimeSessionCoordinator {
     } finally { if (!this.owned) this.stopMonitor(); this.closing = false; }
   }
 
-  private async performLaunch(owned: OwnedSession, options: ProcessStartOptions, deadline?: number): Promise<RuntimeSessionSnapshot> {
+  private async performLaunch(owned: OwnedSession, options: ProcessStartOptions, deadline?: number, verifyHealth = false): Promise<RuntimeSessionSnapshot> {
     try {
       owned.processAttempted = true;
       const starting = Promise.resolve(this.runner.start({ ...options, onOwner: childId => { owned.processChildId = childId; }, env: { ...options.env, GODOT_RUNTIME_TOKEN: owned.secret } }));
@@ -256,6 +266,7 @@ export class RuntimeSessionCoordinator {
       }
       if (this.owned !== owned || owned.state === "stopping") throw new Error("Runtime launch was cancelled during shutdown.");
       owned.state = owned.mode === "debug" && owned.dap ? "debug_ready" : "running";
+      if (verifyHealth || owned.bridge) await this.healthCheck(owned.id);
       this.startMonitor(owned);
       return snapshot(owned);
     } catch (error) {
@@ -369,6 +380,7 @@ export class RuntimeSessionCoordinator {
         throw new Error("Runtime launch ended before bridge connection completed.");
       }
       this.registerBridge(owned, connected);
+      await this.healthCheck(owned.id);
       if (debugAttach) {
         while (true) {
           const dap = this.dapFactory(); owned.dap = dap; const remaining = deadline! - Date.now();

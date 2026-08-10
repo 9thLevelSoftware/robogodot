@@ -3,6 +3,7 @@ import { z } from "zod";
 import { GodotMcpError } from "../errors.js";
 import { registerTool, type ToolDefinition } from "../registry.js";
 import type { RuntimeMode, RuntimeOutput, RuntimeSessionSnapshot, RuntimeStopResult } from "../runtime/session.js";
+import { validateHealthResponse, type RuntimeHealthResponse } from "../runtime/contract.js";
 
 export interface RuntimeLaunchOptions { scene?: string; args?: string[] }
 export interface RuntimeToolService {
@@ -10,6 +11,7 @@ export interface RuntimeToolService {
   launch(mode: RuntimeMode, options: RuntimeLaunchOptions): Promise<RuntimeSessionSnapshot>;
   stop(sessionId: string): Promise<RuntimeStopResult>;
   output(sessionId: string, since: number, limit: number): Promise<RuntimeOutput>;
+  healthCheck(sessionId: string): Promise<RuntimeHealthResponse>;
   sceneTree?(sessionId: string, maxDepth: number): Promise<unknown>;
   getNode?(sessionId: string, path: string, properties: string[]): Promise<unknown>;
   input?(sessionId: string, input: RuntimeInput): Promise<unknown>;
@@ -48,9 +50,11 @@ const treeOutput = z.object({ sessionId: bridgeSessionId, nodes: z.array(nodeRec
 const nodeOutput = z.object({ sessionId: bridgeSessionId, path: nodePath, type: utf8(256), properties: z.record(z.string(), z.json()), omittedProperties: z.array(propertyName).max(64) }).strict();
 const inputOutput = z.object({ sessionId: bridgeSessionId, accepted: z.literal(true) }).strict();
 const screenshotOutput = z.object({ sessionId: bridgeSessionId, path: utf8(4096), absolutePath: utf8(4096), width: z.number().int().positive(), height: z.number().int().positive(), bytes: z.number().int().positive().max(16 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), format: z.literal("png") }).strict();
+const healthCapabilities = z.object({ scene_tree: z.literal(true), get_node: z.literal(true), input: z.literal(true), screenshot: z.literal(true) }).strict();
+const healthOutput = z.object({ sessionId: bridgeSessionId, ready: z.literal(true), manifestVersion: z.literal(2), protocolVersion: z.literal(2), addonFingerprint: z.string().regex(/^[a-f0-9]{64}$/), engine: z.object({ major: z.number().int().nonnegative(), minor: z.number().int().nonnegative(), patch: z.number().int().nonnegative(), status: utf8(128).min(1) }).strict(), capabilities: healthCapabilities, physicsFrame: z.number().int().nonnegative().safe(), renderFrame: z.number().int().nonnegative().safe() }).strict();
 
 const unavailable = (): never => { throw new GodotMcpError("not_connected", "The runtime process service is not configured.", "Configure Godot and the runtime session coordinator before using process tools."); };
-export const disconnectedRuntime: RuntimeToolService = { launch: async () => unavailable(), stop: async () => unavailable(), output: async () => unavailable() };
+export const disconnectedRuntime: RuntimeToolService = { launch: async () => unavailable(), stop: async () => unavailable(), output: async () => unavailable(), healthCheck: async () => unavailable() };
 
 export function registerRuntimeTools(server: McpServer, service: RuntimeToolService): void {
   const registerRuntimeTool = <Input extends Record<string, unknown>, Output extends Record<string, unknown>>(definition: ToolDefinition<Input, Output>) => registerTool(server, definition, service.redactError?.bind(service));
@@ -65,6 +69,8 @@ export function registerRuntimeTools(server: McpServer, service: RuntimeToolServ
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string }) => normalizeStop(await service.stop(input.sessionId)) });
   registerRuntimeTool({ name: "godot_run_output", description: "Read a bounded cursor page of normalized managed-process output.", inputSchema: outputInput, outputSchema: pageOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, handler: async (input: { sessionId: string; since: number; limit: number }) => normalizePage(await service.output(input.sessionId, input.since, input.limit)) });
+  registerRuntimeTool({ name: "godot_runtime_status", description: "Verify the authenticated runtime contract, engine, capabilities, and shallow scene-tree probe.", inputSchema: stopInput, outputSchema: healthOutput,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string }) => normalizeHealth(input.sessionId, await service.healthCheck(input.sessionId)) });
   registerRuntimeTool({ name: "godot_runtime_scene_tree", description: "Read a bounded live runtime scene hierarchy.", inputSchema: sceneTreeInput, outputSchema: treeOutput,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }, handler: async (input: { sessionId: string; maxDepth: number }) => normalizeTree(await bridgeOperation(service, service.sceneTree)(input.sessionId, input.maxDepth)) });
   registerRuntimeTool({ name: "godot_runtime_get_node", description: "Read allowlisted properties from one live runtime node.", inputSchema: nodeInput, outputSchema: nodeOutput,
@@ -89,6 +95,10 @@ function normalizePage(value: unknown) { const records = own(value, "records"); 
 function normalizeTree(value: unknown) { const nodes = dataArray(own(value, "nodes"), 1000); const truncation = own(value, "truncated"); return parsed(treeOutput, { sessionId: own(value, "sessionId"), nodes: nodes.map(item => ({ path: own(item, "path"), name: own(item, "name"), type: own(item, "type"), depth: own(item, "depth") })), truncated: { nodes: own(truncation, "nodes"), depth: own(truncation, "depth") } }); }
 function normalizeNode(value: unknown) { const properties = own(value, "properties"); const omitted = dataArray(own(value, "omittedProperties"), 64); return parsed(nodeOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), type: own(value, "type"), properties: copyJsonObject(properties, new Set(), 0), omittedProperties: omitted }); }
 function normalizeInput(value: unknown) { return parsed(inputOutput, { sessionId: own(value, "sessionId"), accepted: own(value, "accepted") }); }
+function normalizeHealth(sessionId: string, value: unknown) {
+  const health = validateHealthResponse(value);
+  return parsed(healthOutput, { sessionId, ready: true, ...health });
+}
 function normalizeScreenshot(value: unknown) { return parsed(screenshotOutput, { sessionId: own(value, "sessionId"), path: own(value, "path"), absolutePath: own(value, "absolutePath"), width: own(value, "width"), height: own(value, "height"), bytes: own(value, "bytes"), sha256: own(value, "sha256"), format: own(value, "format") }); }
 function optionalOwn(value: unknown, key: string): unknown { let descriptor: PropertyDescriptor | undefined; try { descriptor = (typeof value === "object" && value !== null) ? Object.getOwnPropertyDescriptor(value, key) : undefined; } catch { throw malformed(); } if (!descriptor) return undefined; if (!("value" in descriptor)) throw malformed(); return descriptor.value; }
 function malformed() { return new GodotMcpError("godot_error", "Runtime service returned an invalid response.", "Check that the runtime coordinator and MCP server versions are compatible."); }

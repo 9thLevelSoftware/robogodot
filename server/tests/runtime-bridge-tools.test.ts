@@ -6,6 +6,7 @@ import { link, lstat, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { RuntimeSessionCoordinator } from "../src/runtime/session.js";
+import { RUNTIME_ADDON_FINGERPRINT, RUNTIME_CAPABILITIES } from "../src/runtime/contract.js";
 
 const SESSION = "a".repeat(32);
 async function harness(runtime: any) {
@@ -13,7 +14,7 @@ async function harness(runtime: any) {
   const [ct, st] = InMemoryTransport.createLinkedPair(); await Promise.all([server.connect(st), client.connect(ct)]);
   return { client, close: async () => { await client.close(); await server.close(); } };
 }
-const base = () => ({ launch: vi.fn(), stop: vi.fn(), output: vi.fn() });
+const base = () => ({ launch: vi.fn(), stop: vi.fn(), output: vi.fn(), healthCheck: vi.fn() });
 const makePng = (width = 8, height = 6, bytes = 24) => { const png = Buffer.alloc(bytes); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.write("IHDR", 12, "ascii"); png.writeUInt32BE(width, 16); png.writeUInt32BE(height, 20); return png; };
 const tempRoot = async (prefix: string) => realpath(await mkdtemp(join(tmpdir(), prefix)));
 async function coordinatorHarness(root: string, request: (session: string, method: string, params: unknown) => Promise<unknown>, dependencies: Record<string, unknown> = {}) {
@@ -26,11 +27,12 @@ async function coordinatorHarness(root: string, request: (session: string, metho
 function errorPayload(result: any) { expect(result.isError).toBe(true); expect(result.structuredContent).toBeUndefined(); return JSON.parse(result.content[0].text); }
 
 describe("public runtime bridge tools", () => {
-  it("registers four reviewed tools after process tools with exact annotations", async () => {
+  it("registers five reviewed tools after process tools with exact annotations", async () => {
     const h = await harness(base()); try {
       const tools = (await h.client.listTools()).tools.filter(t => t.name.startsWith("godot_runtime_"));
-      expect(tools.map(t => t.name)).toEqual(["godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot"]);
+      expect(tools.map(t => t.name)).toEqual(["godot_runtime_status", "godot_runtime_scene_tree", "godot_runtime_get_node", "godot_runtime_input", "godot_runtime_screenshot"]);
       expect(tools.map(t => t.annotations)).toEqual([
+        { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -39,6 +41,17 @@ describe("public runtime bridge tools", () => {
     } finally { await h.close(); }
   });
 
+  it("returns ready status from the read-only runtime status tool", async () => {
+    const runtime = {
+      ...base(),
+      healthCheck: vi.fn().mockResolvedValue({ manifestVersion: 2, protocolVersion: 2, addonFingerprint: RUNTIME_ADDON_FINGERPRINT, engine: { major: 4, minor: 5, patch: 0, status: "stable" }, capabilities: Object.fromEntries(RUNTIME_CAPABILITIES.map(capability => [capability, true])), physicsFrame: 3, renderFrame: 4 }),
+    };
+    const h = await harness(runtime);
+    try {
+      await expect(h.client.callTool({ name: "godot_runtime_status", arguments: { sessionId: SESSION } })).resolves.toMatchObject({ structuredContent: expect.objectContaining({ sessionId: SESSION, ready: true, manifestVersion: 2 }) });
+      expect(runtime.healthCheck).toHaveBeenCalledWith(SESSION);
+    } finally { await h.close(); }
+  });
   it("dispatches bounded inputs and publishes exact normalized own-data outputs", async () => {
     const inherited = Object.create({ token: "leak" }); Object.assign(inherited, { sessionId: SESSION, nodes: [{ path: ".", name: "Root", type: "Node", depth: 0, extra: true }], truncated: { nodes: false, depth: true }, extra: true });
     const runtime = { ...base(), sceneTree: vi.fn().mockResolvedValue(inherited), getNode: vi.fn().mockResolvedValue({ sessionId: SESSION, path: ".", type: "Node", properties: { name: "Root" }, omittedProperties: ["script"], secret: "leak" }), input: vi.fn().mockResolvedValue({ sessionId: SESSION, accepted: true }), screenshot: vi.fn().mockResolvedValue({ sessionId: SESSION, path: "shots/a.png", absolutePath: "C:/safe/a.png", width: 8, height: 6, bytes: 80, sha256: "b".repeat(64), format: "png" }) };
